@@ -8355,11 +8355,12 @@ static GMenuModel *build_menu_model(void)
     }
     {   /* Panels — incl. Git */
         GMenu *grp = g_menu_new();
-        g_menu_append(grp, "Project Panels", "app.toggle-project");
-        g_menu_append(grp, "Document Map",   "app.toggle-docmap");
-        g_menu_append(grp, "Document List",  "app.toggle-doclist");
-        g_menu_append(grp, "Function List",  "app.toggle-funclist");
-        g_menu_append(grp, "Git",            "app.toggle-gitpanel");
+        g_menu_append(grp, "Project Panels",   "app.toggle-project");
+        g_menu_append(grp, "Document Map",     "app.toggle-docmap");
+        g_menu_append(grp, "Document List",    "app.toggle-doclist");
+        g_menu_append(grp, "Function List",    "app.toggle-funclist");
+        g_menu_append(grp, "Markdown Preview", "app.toggle-mdpreview");
+        g_menu_append(grp, "Git",              "app.toggle-gitpanel");
         g_menu_append_section(view, NULL, G_MENU_MODEL(grp));
         g_object_unref(grp);
     }
@@ -10180,6 +10181,11 @@ static void on_startup(GtkApplication *app, gpointer ud)
         gtk_application_set_accels_for_action(app, "app.zoom-reset", zr);
     }
     set_accel(app, "app.word-wrap",    "<Primary><Alt>w");
+    /* G29 — Markdown Preview panel toggle. A Linux-ahead built-in panel;
+     * macOS ships Markdown as a plugin, so there is no macOS accel to copy.
+     * Ctrl+Alt+M (M for Markdown) — free in the table, in line with the
+     * Ctrl+Alt view-toggle family (word-wrap above, column-mode below). */
+    set_accel(app, "app.toggle-mdpreview", "<Primary><Alt>m");
     set_accel(app, "app.fullscreen",   "F11");
     set_accel2(app, "app.tab-next", "<Primary>Page_Down", "<Primary>Tab");
     set_accel2(app, "app.tab-prev", "<Primary>Page_Up",
