@@ -1199,7 +1199,12 @@ typedef sptr_t (*SciFnDirectStatus)(sptr_t ptr, unsigned int iMessage, uptr_t wP
 #define SCI_GETLEXER 4002
 #define SCI_COLOURISE 4003
 #define SCI_SETPROPERTY 4004
-#define KEYWORDSET_MAX 8
+/* Nextpad: raised from the stock 8 so the extended Lexilla UDL lexer
+ * (SCE_USER_KWLIST_TOTAL 28 / MAPPER_TOTAL 15) gets a keyWordLists array
+ * large enough. With stock 8, ColouriseUserDoc reads kwLists[9] (the
+ * nullptr terminator) -> SIGSEGV when opening any UDL file (e.g. .md).
+ * Matches the app's own src/sci_messages.h, which already uses 30. */
+#define KEYWORDSET_MAX 30
 #define SCI_SETKEYWORDS 4005
 #define SCI_GETPROPERTY 4008
 #define SCI_GETPROPERTYEXPANDED 4009
