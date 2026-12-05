@@ -407,6 +407,7 @@ Translation note:
 					<Item id="50011" name="Function Parameters Next Hint"/>
 					<Item id="50005" name="Toggle macro record"/>
 					<Item id="50006" name="Path Completion"/>
+					<Item id="50012" name="Markdown Preview"/>
 					<Item id="44042" name="Hide Lines"/>
 					<Item id="42040" name="Open All Recent Files"/>
 					<Item id="42041" name="Empty Recent Files List"/>

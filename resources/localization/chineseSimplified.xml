@@ -404,6 +404,7 @@ Translation note:
 					<Item id="50011" name="函数参数下一个提示"/>
 					<Item id="50005" name="启动/停止宏录制"/>
 					<Item id="50006" name="路径自动补全"/>
+					<Item id="50012" name="Markdown 预览"/>
 					<Item id="44042" name="隐藏行"/>
 					<Item id="42040" name="打开所有最近的文件"/>
 					<Item id="42041" name="清空最近的文件列表"/>

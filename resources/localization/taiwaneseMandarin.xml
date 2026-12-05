@@ -370,6 +370,7 @@
 					<Item id="50002" name="函式參數提示"/>
 					<Item id="50005" name="切換巨集錄製"/>
 					<Item id="50006" name="路徑自動完成"/>
+					<Item id="50012" name="Markdown 預覽"/>
 					<Item id="44042" name="隱藏此行"/>
 					<Item id="42040" name="開啟所有最近使用的檔案"/>
 					<Item id="42041" name="清空最近使用的檔案"/>
