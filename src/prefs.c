@@ -168,6 +168,8 @@ NppPrefs g_prefs = {
     /* Auto-completion */
     .autocomplete_enabled    = TRUE,
     .autocomplete_min_chars  = 1,
+    .ac_insert_tab           = TRUE,  /* GH #13 — Windows/macOS default */
+    .ac_insert_enter         = TRUE,
     .ac_mode                 = 2,     /* Function and word (Windows dflt) */
     .ac_brief                = FALSE,
     .ac_ignore_numbers       = FALSE,
@@ -205,6 +207,7 @@ NppPrefs g_prefs = {
     /* Tab bar */
     .tab_close_button        = TRUE,
     .double_click_tab_close  = FALSE,
+    .exit_on_close_last_tab  = FALSE,
     .tab_bar_wrap            = FALSE,
     .tab_max_label_width     = 200,
     .hide_tab_bar            = FALSE,
@@ -311,6 +314,7 @@ static void apply_attr(const char *group, const char *attr, const char *val)
     if (!strcmp(group, "TabBar")) {
         if      (!strcmp(attr, "closeButton"))        g_prefs.tab_close_button       = is_yes(val);
         else if (!strcmp(attr, "doubleClick2Close"))  g_prefs.double_click_tab_close = is_yes(val);
+        else if (!strcmp(attr, "exitOnCloseLastTab")) g_prefs.exit_on_close_last_tab = is_yes(val);
         else if (!strcmp(attr, "multiLine"))          g_prefs.tab_bar_wrap           = is_yes(val);
         else if (!strcmp(attr, "followZoom"))         g_prefs.tab_follow_zoom        = is_yes(val);
         else if (!strcmp(attr, "tabCompactLabelLen")) g_prefs.tab_max_label_width    = atoi(val);
@@ -353,6 +357,10 @@ static void apply_attr(const char *group, const char *attr, const char *val)
         else if (!strcmp(attr, "funcParams"))         g_prefs.func_params_hint       = is_yes(val);
         else if (!strcmp(attr, "briefList"))          g_prefs.ac_brief               = is_yes(val);
         else if (!strcmp(attr, "ignoreNumbers"))      g_prefs.ac_ignore_numbers      = is_yes(val);
+        else if (!strcmp(attr, "insertSelectedItemUseTAB"))
+            g_prefs.ac_insert_tab   = is_yes(val);
+        else if (!strcmp(attr, "insertSelectedItemUseENTER"))
+            g_prefs.ac_insert_enter = is_yes(val);
     }
     else if (!strcmp(group, "auto-insert")) {
         if      (!strcmp(attr, "parentheses"))   g_prefs.ai_parens   = is_yes(val);
@@ -438,6 +446,11 @@ static void apply_attr(const char *group, const char *attr, const char *val)
     }
     else if (!strcmp(group, "Localization")) {
         if (!strcmp(attr, "language")) {
+            /* Legacy/phantom value: the Windows translation TEMPLATE was
+             * selectable in the picker until the build_lang_list skip —
+             * anyone who picked it carries this stem in config. Normalize
+             * to plain English (macOS NppLocalizer.mm:189-190 parity). */
+            if (!strcmp(val, "english_customizable")) val = "english";
             strncpy(g_prefs.ui_language, val, sizeof(g_prefs.ui_language) - 1);
             g_prefs.ui_language[sizeof(g_prefs.ui_language) - 1] = '\0';
         }
@@ -660,6 +673,27 @@ static void xml_start(GMarkupParseContext *ctx, const gchar *el,
         if (lang) prefs_tab_override_set(lang, tab_size, use_tabs);
         return;
     }
+    /* <UserDefinePair open="NN" close="NN"/> — children of the
+     * auto-insert GUIConfig (Windows matchedPairConf schema; ASCII
+     * codes 0-127). Keep st->group: siblings may follow. */
+    if (strcmp(el, "UserDefinePair") == 0) {
+        if (strcmp(st->group, "auto-insert") == 0) {
+            int open = -1, close = -1;
+            for (int i = 0; names[i]; i++) {
+                if      (!strcmp(names[i], "open"))  open  = atoi(vals[i]);
+                else if (!strcmp(names[i], "close")) close = atoi(vals[i]);
+            }
+            if (open > 0 && open < 128 && close > 0 && close < 128) {
+                for (int i = 0; i < 3; i++) {
+                    if (g_prefs.ai_user_open[i]) continue;
+                    g_prefs.ai_user_open[i]  = (char)open;
+                    g_prefs.ai_user_close[i] = (char)close;
+                    break;
+                }
+            }
+        }
+        return;
+    }
     if (strcmp(el, "GUIConfig") != 0) { st->group[0] = '\0'; return; }
 
     const char *name = NULL;
@@ -669,6 +703,14 @@ static void xml_start(GMarkupParseContext *ctx, const gchar *el,
     if (!name) return;
     g_strlcpy(st->group, name, sizeof(st->group));
     g_string_truncate(st->text, 0);
+
+    /* User pairs are appended by <UserDefinePair> children — clear the
+     * slots when their parent GUIConfig (re)opens so a reload cannot
+     * duplicate them. */
+    if (!strcmp(name, "auto-insert")) {
+        memset(g_prefs.ai_user_open,  0, sizeof(g_prefs.ai_user_open));
+        memset(g_prefs.ai_user_close, 0, sizeof(g_prefs.ai_user_close));
+    }
 
     /* DarkMode needs a 2-pass over attrs since enable + darkModeAuto
      * together determine appearance and they can arrive in any order. */
@@ -788,9 +830,11 @@ void prefs_save(void)
     /* TabBar */
     g_string_append_printf(b,
         "        <GUIConfig name=\"TabBar\" closeButton=\"%s\" doubleClick2Close=\"%s\" "
+        "exitOnCloseLastTab=\"%s\" "
         "reduce=\"yes\" dragAndDrop=\"yes\" drawTopBar=\"yes\" drawInactiveTab=\"yes\" "
         "pinButton=\"yes\" multiLine=\"%s\" followZoom=\"%s\" tabCompactLabelLen=\"%d\" hide=\"%s\" />\n",
         b2yn(g_prefs.tab_close_button), b2yn(g_prefs.double_click_tab_close),
+        b2yn(g_prefs.exit_on_close_last_tab),
         b2yn(g_prefs.tab_bar_wrap), b2yn(g_prefs.tab_follow_zoom),
 g_prefs.tab_max_label_width,
         b2yn(g_prefs.hide_tab_bar));
@@ -869,20 +913,38 @@ g_prefs.tab_max_label_width,
 
     /* auto-completion */
     g_string_append_printf(b,
-        "        <GUIConfig name=\"auto-completion\" autoCAction=\"%s\" triggerFromNbChar=\"%d\" funcParams=\"%s\" briefList=\"%s\" ignoreNumbers=\"%s\" />\n",
+        "        <GUIConfig name=\"auto-completion\" autoCAction=\"%s\" triggerFromNbChar=\"%d\" funcParams=\"%s\" briefList=\"%s\" ignoreNumbers=\"%s\" insertSelectedItemUseTAB=\"%s\" insertSelectedItemUseENTER=\"%s\" />\n",
         !g_prefs.autocomplete_enabled ? "0"
             : g_prefs.ac_mode == 0 ? "1"
             : g_prefs.ac_mode == 1 ? "2" : "3",
         g_prefs.autocomplete_min_chars,
         b2yn(g_prefs.func_params_hint),
-        b2yn(g_prefs.ac_brief), b2yn(g_prefs.ac_ignore_numbers));
+        b2yn(g_prefs.ac_brief), b2yn(g_prefs.ac_ignore_numbers),
+        b2yn(g_prefs.ac_insert_tab), b2yn(g_prefs.ac_insert_enter));
 
-    /* auto-insert (Windows matchedPairConf schema) */
-    g_string_append_printf(b,
-        "        <GUIConfig name=\"auto-insert\" parentheses=\"%s\" brackets=\"%s\" curlyBrackets=\"%s\" quotes=\"%s\" doubleQuotes=\"%s\" htmlXmlTag=\"%s\" />\n",
-        b2yn(g_prefs.ai_parens), b2yn(g_prefs.ai_brackets),
-        b2yn(g_prefs.ai_braces), b2yn(g_prefs.ai_quotes),
-        b2yn(g_prefs.ai_dquotes), b2yn(g_prefs.ai_html));
+    /* auto-insert (Windows matchedPairConf schema; user pairs as
+     * <UserDefinePair open close> children, ASCII codes) */
+    {
+        gboolean any_pair = FALSE;
+        for (int i = 0; i < 3; i++)
+            if (g_prefs.ai_user_open[i] && g_prefs.ai_user_close[i])
+                any_pair = TRUE;
+        g_string_append_printf(b,
+            "        <GUIConfig name=\"auto-insert\" parentheses=\"%s\" brackets=\"%s\" curlyBrackets=\"%s\" quotes=\"%s\" doubleQuotes=\"%s\" htmlXmlTag=\"%s\"%s\n",
+            b2yn(g_prefs.ai_parens), b2yn(g_prefs.ai_brackets),
+            b2yn(g_prefs.ai_braces), b2yn(g_prefs.ai_quotes),
+            b2yn(g_prefs.ai_dquotes), b2yn(g_prefs.ai_html),
+            any_pair ? ">" : " />");
+        if (any_pair) {
+            for (int i = 0; i < 3; i++)
+                if (g_prefs.ai_user_open[i] && g_prefs.ai_user_close[i])
+                    g_string_append_printf(b,
+                        "            <UserDefinePair open=\"%d\" close=\"%d\" />\n",
+                        (int)g_prefs.ai_user_open[i],
+                        (int)g_prefs.ai_user_close[i]);
+            g_string_append(b, "        </GUIConfig>\n");
+        }
+    }
 
     /* SmartHighLight */
     g_string_append_printf(b,
@@ -1264,6 +1326,8 @@ CHK(show_indent_guides,show_indent_guides,         editor_apply_prefs())
 CHK(cjk_wrap,          cjk_wrap,                   editor_apply_prefs())
 CHK(ac_brief,          ac_brief,                   (void)0)
 CHK(ac_ignore_numbers, ac_ignore_numbers,          (void)0)
+CHK(ac_insert_tab,     ac_insert_tab,              (void)0)
+CHK(ac_insert_enter,   ac_insert_enter,            (void)0)
 CHK(ai_parens,         ai_parens,                  (void)0)
 CHK(ai_brackets,       ai_brackets,                (void)0)
 CHK(ai_braces,         ai_braces,                  (void)0)
@@ -1388,6 +1452,7 @@ CHK(lf_allow_bm,       large_file_allow_brace_match,  (void)0)
 CHK(lf_allow_url,      large_file_allow_url_click,    (void)0)
 CHK(tab_close_btn,     tab_close_button,           (void)0)
 CHK(tab_dclose,        double_click_tab_close,     (void)0)
+CHK(tab_last_exit,     exit_on_close_last_tab,     (void)0)
 CHK(tab_wrap,          tab_bar_wrap,               editor_tabstrip_sync())   /* GAP-32 */
 CHK(tab_follow_zoom,   tab_follow_zoom,            editor_refresh_all_tab_labels())   /* GAP-31 */
 CHK(hide_tab_bar,      hide_tab_bar,               editor_apply_prefs())
@@ -1498,11 +1563,61 @@ static void on_ai_adv(GtkToggleButton *b, gpointer d)             { (void)d; if 
 
 static void on_ac_min(GtkSpinButton *s, gpointer d)
     { (void)d; g_prefs.autocomplete_min_chars = (int)gtk_spin_button_get_value(s); prefs_save(); }
-static void on_ac_mode(GtkComboBox *c, gpointer d)
+/* macOS _updateACModeControls: "brief" only matters for the function
+ * list, "Ignore numbers" only for the word list. */
+static GtkWidget *s_ac_brief_chk = NULL, *s_ac_ignnum_chk = NULL;
+static void ac_mode_gate(void)
 {
-    (void)d;
-    int i = gtk_combo_box_get_active(c);
-    if (i >= 0 && i <= 2) g_prefs.ac_mode = i;
+    if (s_ac_brief_chk)
+        gtk_widget_set_sensitive(s_ac_brief_chk,
+            g_prefs.ac_mode == 0 || g_prefs.ac_mode == 2);
+    if (s_ac_ignnum_chk)
+        gtk_widget_set_sensitive(s_ac_ignnum_chk,
+            g_prefs.ac_mode == 1 || g_prefs.ac_mode == 2);
+}
+
+static void on_ac_mode_radio(GtkCheckButton *c, gpointer d)
+{
+    if (!gtk_check_button_get_active(c)) return;   /* only the new pick */
+    g_prefs.ac_mode = GPOINTER_TO_INT(d);
+    ac_mode_gate();
+    prefs_save();
+}
+
+/* Compact matched-pair entries: stock GTK entries are ~34 px tall, a
+ * head above a checkbox row — shrink them so the shared Auto-Insert
+ * grid keeps checkbox-height rows. */
+static void ensure_pair_entry_css(void)
+{
+    static gboolean done = FALSE;
+    if (done) return;
+    done = TRUE;
+    static const char *css =
+        "entry.npp-pair-entry { min-height: 20px;"
+        "  padding-top: 2px; padding-bottom: 2px; }";
+    GtkCssProvider *p = gtk_css_provider_new();
+#if GTK_CHECK_VERSION(4, 12, 0)
+    gtk_css_provider_load_from_string(p, css);
+#else
+    gtk_css_provider_load_from_data(p, css, -1);   /* pre-4.12 API */
+#endif
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+        GTK_STYLE_PROVIDER(p), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(p);
+}
+
+/* Matched-pair Open/Close entries — user_data 0..2 = open, 3..5 = close.
+ * A pair only takes effect when both slots are set (macOS
+ * _collectAutoInsertUserPairs stores only complete pairs; here the
+ * engine checks both, so partial input is simply inert). ASCII only,
+ * first character used — matching Windows (< 0x80). */
+static void on_ai_pair_changed(GtkEditable *e, gpointer d)
+{
+    int idx = GPOINTER_TO_INT(d);
+    const char *t = gtk_editable_get_text(e);
+    char c = (t && t[0] && !(t[0] & 0x80)) ? t[0] : 0;
+    if (idx < 3) g_prefs.ai_user_open[idx]      = c;
+    else         g_prefs.ai_user_close[idx - 3] = c;
     prefs_save();
 }
 
@@ -1697,13 +1812,27 @@ static GtkWidget *page_general(void)
      * layout. "-inspired" on Linux: there is no actual Tahoe/Liquid Glass
      * here, only our flat interpretation. Restart-gated. */
     GtkWidget *th = gtk_label_new(NULL);
-    prefs_markup_bold(GTK_LABEL(th), "Tahoe-inspired");
+    prefs_markup_bold(GTK_LABEL(th), "Tahoe");
     gtk_widget_set_halign(th, GTK_ALIGN_START);
     gtk_widget_set_margin_top(th, 8);
     gtk_grid_attach(GTK_GRID(g), th, 0, r++, 2, 1);
-    make_check(g, r++, "Switch to the New Tahoe-inspired look (Beta)",
-               g_prefs.appearance_style == 1, G_CALLBACK(on_modern_style));
-    GtkWidget *tn = gtk_label_new(i18n_translate("Takes effect on next launch."));
+    {   /* GAP-199(b) — macOS PreferencesWindowController.mm:1025:
+         * translate the historical catalog literal so row 90362 still
+         * resolves in every language, then strip the " (Beta)" tail
+         * from the RESOLVED string for display. */
+        char *tl =
+            g_strdup(i18n_translate("Switch to the New Tahoe look (Beta)"));
+        for (char *beta; (beta = strstr(tl, " (Beta)")) != NULL; )
+            memmove(beta, beta + 7, strlen(beta + 7) + 1);
+        GtkWidget *c = gtk_check_button_new_with_label(tl);
+        g_free(tl);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c),
+                                     g_prefs.appearance_style == 1);
+        gtk_grid_attach(GTK_GRID(g), c, 0, r++, 2, 1);
+        g_signal_connect(c, "toggled", G_CALLBACK(on_modern_style), NULL);
+    }
+    GtkWidget *tn = gtk_label_new(i18n_translate(
+        "The new Tahoe look will be applied after you restart Nextpad++."));
     gtk_widget_set_halign(tn, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), tn, 0, r++, 2, 1);
 
@@ -1729,6 +1858,8 @@ static GtkWidget *page_tab_bar(void)
     int r = 0;
     make_check(g, r++, "Show close button on tabs",      g_prefs.tab_close_button,      G_CALLBACK(on_tab_close_btn));
     make_check(g, r++, "Double-click to close tab",      g_prefs.double_click_tab_close, G_CALLBACK(on_tab_dclose));
+    /* y2m.9 — Windows IDC_CHECK_TAB_LAST_EXIT (row 6121), macOS 5ac183f. */
+    make_check(g, r++, "Exit on close the last tab",     g_prefs.exit_on_close_last_tab, G_CALLBACK(on_tab_last_exit));
     make_check(g, r++, "Wrap tabs to multiple lines",    g_prefs.tab_bar_wrap,          G_CALLBACK(on_tab_wrap));
     make_check(g, r++, "Tab size follows document zoom", g_prefs.tab_follow_zoom,       G_CALLBACK(on_tab_follow_zoom));
     make_check(g, r++, "Hide tab bar",                   g_prefs.hide_tab_bar,          G_CALLBACK(on_hide_tab_bar));
@@ -1777,9 +1908,9 @@ static GtkWidget *page_dark_mode(void)
     gtk_grid_attach(GTK_GRID(g), l, 0, r++, 2, 1);
     gtk_grid_attach(GTK_GRID(g), d, 0, r++, 2, 1);
 
-    GtkWidget *note = gtk_label_new(
+    GtkWidget *note = gtk_label_new(i18n_translate(
         "Applies immediately. Panels already open keep their old title-bar "
-        "shade until reopened.");
+        "shade until reopened."));
     gtk_widget_set_halign(note, GTK_ALIGN_START);
     gtk_widget_set_margin_top(note, 8);
     gtk_grid_attach(GTK_GRID(g), note, 0, r++, 2, 1);
@@ -1788,49 +1919,170 @@ static GtkWidget *page_dark_mode(void)
 
 static GtkWidget *page_auto_completion(void)
 {
-    /* Auto-Completion — mirrors macOS _buildAutoCompletionPage at line
-     * 1356: enable, from-Nth-char, function-parameter hint. The same
-     * fields are also in the Editor page today; surfacing them here
-     * matches macOS layout without breaking the editor page. */
-    GtkWidget *g = make_grid();
-    int r = 0;
-    make_check(g, r++, "Enable auto-completion on each input",
+    /* Auto-Completion — mirrors macOS _buildAutoCompletionPage: a
+     * TWO-COLUMN top area (left: enable + mode radios + brief + func
+     * params; right: From-N + Insert Selection + Ignore numbers) and a
+     * two-column Auto-Insert area (checkbox pairs | 3 user-defined
+     * matched pairs with Open/Close fields). Labels use the exact
+     * macOS/Windows English so the GAP-182 harvest localizes them. */
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(outer, 12);
+    gtk_widget_set_margin_end(outer, 12);
+    gtk_widget_set_margin_top(outer, 12);
+    gtk_widget_set_margin_bottom(outer, 12);
+
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 32);
+    gtk_box_append(GTK_BOX(outer), top);
+
+    /* ── top left ── */
+    GtkWidget *gl = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(gl), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(gl), 12);
+    gtk_box_append(GTK_BOX(top), gl);
+    int rl = 0;
+    make_check(gl, rl++, "Enable auto-completion on each input",
         g_prefs.autocomplete_enabled, G_CALLBACK(on_ac_enable));
-    make_check(g, r++, "Function parameters hint on input",
+
+    /* Completion mode — RADIOS like macOS/Windows (was a combo). */
+    {
+        static const char *kModes[3] = {
+            "Function completion", "Word completion",
+            "Function and word completion" };
+        GtkWidget *first = NULL;
+        int active = (g_prefs.ac_mode >= 0 && g_prefs.ac_mode <= 2)
+                   ? g_prefs.ac_mode : 2;
+        for (int i = 0; i < 3; i++) {
+            GtkWidget *rb =
+                gtk_check_button_new_with_label(i18n_translate(kModes[i]));
+            if (first)
+                gtk_check_button_set_group(GTK_CHECK_BUTTON(rb),
+                                           GTK_CHECK_BUTTON(first));
+            else first = rb;
+            gtk_widget_set_margin_start(rb, 20);
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(rb), i == active);
+            gtk_grid_attach(GTK_GRID(gl), rb, 0, rl++, 2, 1);
+            g_signal_connect(rb, "toggled",
+                             G_CALLBACK(on_ac_mode_radio), GINT_TO_POINTER(i));
+        }
+    }
+    s_ac_brief_chk = make_check(gl, rl++, "Make auto-completion list brief",
+        g_prefs.ac_brief, G_CALLBACK(on_ac_brief));
+    make_check(gl, rl++, "Function parameters hint on input",
         g_prefs.func_params_hint, G_CALLBACK(on_fph));
 
-    /* Completion source (macOS Phase 1 / Windows autoCAction). */
-    GtkWidget *md = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Function completion"));
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Word completion"));
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Function and word completion"));
-    gtk_combo_box_set_active(GTK_COMBO_BOX(md),
-        (g_prefs.ac_mode >= 0 && g_prefs.ac_mode <= 2) ? g_prefs.ac_mode : 2);
-    row(g, r++, "Completion source:", md);
-    g_signal_connect(md, "changed", G_CALLBACK(on_ac_mode), NULL);
-
-    GtkWidget *m = gtk_spin_button_new_with_range(1, 10, 1);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(m), g_prefs.autocomplete_min_chars);
-    row(g, r++, "From Nth character:", m);
-    g_signal_connect(m, "value-changed", G_CALLBACK(on_ac_min), NULL);
-
-    make_check(g, r++, "Make the list brief",
-        g_prefs.ac_brief, G_CALLBACK(on_ac_brief));
-    make_check(g, r++, "Ignore numbers",
+    /* ── top right ── */
+    GtkWidget *gr = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(gr), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(gr), 6);
+    gtk_box_append(GTK_BOX(top), gr);
+    int rr = 0;
+    {
+        /* "From [N] th character" — one inline row (macOS/Windows split
+         * strings 6811/6813, so both halves localize). */
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_box_append(GTK_BOX(hb), gtk_label_new(i18n_translate("From")));
+        GtkWidget *m = gtk_spin_button_new_with_range(1, 9, 1);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(m),
+                                  g_prefs.autocomplete_min_chars);
+        g_signal_connect(m, "value-changed", G_CALLBACK(on_ac_min), NULL);
+        gtk_box_append(GTK_BOX(hb), m);
+        gtk_box_append(GTK_BOX(hb),
+                       gtk_label_new(i18n_translate("th character")));
+        gtk_grid_attach(GTK_GRID(gr), hb, 0, rr++, 2, 1);
+    }
+    GtkWidget *ins_hdr = gtk_label_new(i18n_translate("Insert Selection:"));
+    gtk_widget_set_halign(ins_hdr, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(ins_hdr, 6);
+    gtk_grid_attach(GTK_GRID(gr), ins_hdr, 0, rr++, 2, 1);
+    {
+        GtkWidget *c = make_check(gr, rr++, "TAB",
+            g_prefs.ac_insert_tab,   G_CALLBACK(on_ac_insert_tab));
+        gtk_widget_set_margin_start(c, 20);
+        c = make_check(gr, rr++, "ENTER",
+            g_prefs.ac_insert_enter, G_CALLBACK(on_ac_insert_enter));
+        gtk_widget_set_margin_start(c, 20);
+    }
+    s_ac_ignnum_chk = make_check(gr, rr++, "Ignore numbers",
         g_prefs.ac_ignore_numbers, G_CALLBACK(on_ac_ignore_numbers));
+    ac_mode_gate();
 
-    /* Auto-Insert box (macOS Phase 3 / Windows matched-pair conf). */
-    GtkWidget *hdr = gtk_label_new(i18n_translate("Auto-Insert:"));
+    /* ── Auto-Insert (bold header, macOS layout) ── */
+    GtkWidget *hdr = gtk_label_new(NULL);
+    {
+        char *mk = g_markup_printf_escaped("<b>%s</b>",
+                                           i18n_translate("Auto-Insert"));
+        gtk_label_set_markup(GTK_LABEL(hdr), mk);
+        g_free(mk);
+    }
     gtk_widget_set_halign(hdr, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(hdr, 10);
-    gtk_grid_attach(GTK_GRID(g), hdr, 0, r++, 2, 1);
-    make_check(g, r++, "( )",  g_prefs.ai_parens,   G_CALLBACK(on_ai_parens));
-    make_check(g, r++, "[ ]",  g_prefs.ai_brackets, G_CALLBACK(on_ai_brackets));
-    make_check(g, r++, "{ }",  g_prefs.ai_braces,   G_CALLBACK(on_ai_braces));
-    make_check(g, r++, "\" \"",  g_prefs.ai_dquotes,  G_CALLBACK(on_ai_dquotes));
-    make_check(g, r++, "' '",  g_prefs.ai_quotes,   G_CALLBACK(on_ai_quotes));
-    make_check(g, r++, "html/xml close tag", g_prefs.ai_html, G_CALLBACK(on_ai_html));
-    return g;
+    gtk_widget_set_margin_top(hdr, 14);
+    gtk_box_append(GTK_BOX(outer), hdr);
+
+    /* ONE shared grid — side-by-side grids can never share row heights,
+     * which left the checkbox rows floating between the taller entry
+     * rows. Columns: check | check | pair label | Open | Close; row 0
+     * holds the Open/Close headers, rows 1-3 pair a checkbox row with
+     * its matched-pair row (the macOS layout). Entries get a compact
+     * CSS class so a row stays checkbox-tall. */
+    ensure_pair_entry_css();
+    GtkWidget *ga = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(ga), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(ga), 24);
+    gtk_widget_set_margin_top(ga, 8);
+    gtk_box_append(GTK_BOX(outer), ga);
+    {
+        GtkWidget *oh = gtk_label_new(i18n_translate("Open"));
+        GtkWidget *ohc = gtk_label_new(i18n_translate("Close"));
+        gtk_grid_attach(GTK_GRID(ga), oh,  3, 0, 1, 1);
+        gtk_grid_attach(GTK_GRID(ga), ohc, 4, 0, 1, 1);
+
+        struct { const char *lbl; gboolean on; GCallback cb; int col, row; }
+        k[6] = {
+            { "(",  g_prefs.ai_parens,   G_CALLBACK(on_ai_parens),   0, 1 },
+            { "[",  g_prefs.ai_brackets, G_CALLBACK(on_ai_brackets), 0, 2 },
+            { "{",  g_prefs.ai_braces,   G_CALLBACK(on_ai_braces),   0, 3 },
+            { "\"", g_prefs.ai_dquotes,  G_CALLBACK(on_ai_dquotes),  1, 1 },
+            { "'",  g_prefs.ai_quotes,   G_CALLBACK(on_ai_quotes),   1, 2 },
+            { "html/xml close tag",
+                    g_prefs.ai_html,     G_CALLBACK(on_ai_html),     1, 3 },
+        };
+        for (int i = 0; i < 6; i++) {
+            GtkWidget *c =
+                gtk_check_button_new_with_label(i18n_translate(k[i].lbl));
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(c), k[i].on);
+            gtk_widget_set_valign(c, GTK_ALIGN_CENTER);
+            g_signal_connect(c, "toggled", k[i].cb, NULL);
+            gtk_grid_attach(GTK_GRID(ga), c, k[i].col, k[i].row, 1, 1);
+        }
+
+        static const char *kPair[3] =
+            { "Matched pair 1:", "Matched pair 2:", "Matched pair 3:" };
+        for (int i = 0; i < 3; i++) {
+            GtkWidget *lbl = gtk_label_new(i18n_translate(kPair[i]));
+            gtk_widget_set_halign(lbl, GTK_ALIGN_END);
+            gtk_widget_set_margin_start(lbl, 32);
+            gtk_grid_attach(GTK_GRID(ga), lbl, 2, i + 1, 1, 1);
+            for (int oc = 0; oc < 2; oc++) {
+                char cur = oc ? g_prefs.ai_user_close[i]
+                              : g_prefs.ai_user_open[i];
+                GtkWidget *e = gtk_entry_new();
+                gtk_entry_set_max_length(GTK_ENTRY(e), 1);
+                gtk_editable_set_width_chars(GTK_EDITABLE(e), 2);
+                gtk_entry_set_alignment(GTK_ENTRY(e), 0.5f);
+                gtk_widget_add_css_class(e, "npp-pair-entry");
+                gtk_widget_set_valign(e, GTK_ALIGN_CENTER);
+                if (cur) {
+                    char s[2] = { cur, 0 };
+                    gtk_editable_set_text(GTK_EDITABLE(e), s);
+                }
+                g_signal_connect(e, "changed",
+                    G_CALLBACK(on_ai_pair_changed),
+                    GINT_TO_POINTER(oc ? i + 3 : i));
+                gtk_grid_attach(GTK_GRID(ga), e, oc + 3, i + 1, 1, 1);
+            }
+        }
+    }
+    return outer;
 }
 
 static GtkWidget *page_misc(void)
@@ -1900,7 +2152,7 @@ static GtkWidget *page_editor(void)
     /* Top group — view checkboxes (mirrors macOS preferences02.png). */
     make_check(g, r++, "Show line numbers",                     g_prefs.show_line_numbers,      G_CALLBACK(on_show_ln));
     make_check(g, r++, "Word wrap",                             g_prefs.word_wrap,              G_CALLBACK(on_word_wrap));
-    make_check(g, r++, "Show indent guides",                    g_prefs.show_indent_guides,     G_CALLBACK(on_show_indent_guides));
+    make_check(g, r++, "Show Indent Guide",                    g_prefs.show_indent_guides,     G_CALLBACK(on_show_indent_guides));
     /* GAP-119 — sits right under Word wrap, as on macOS. */
     make_check(g, r++, "CJK-friendly word wrap",                g_prefs.cjk_wrap,               G_CALLBACK(on_cjk_wrap));
     make_check(g, r++, "Highlight current line",                g_prefs.highlight_current_line, G_CALLBACK(on_hl_line));
@@ -1973,7 +2225,12 @@ static GtkWidget *page_indentation(void)
      * [Default] edits the global pair; a language row edits its
      * TabCustom override, guarded by "Use default value". */
     GtkWidget *lc = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), i18n_translate("[Default]"));
+    {   /* npplnx-5g7 — brackets composed around the catalog row (6248,
+         * pinned in i18n.c): "[Default]" itself has no catalog row. */
+        gchar *defrow = g_strdup_printf("[%s]", i18n_translate("Default"));
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), defrow);
+        g_free(defrow);
+    }
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), i18n_translate("Normal text"));
     for (int i = 0; ; i++) {
         const char *disp = main_lang_entry(i, NULL);
@@ -1989,11 +2246,11 @@ static GtkWidget *page_indentation(void)
 
     GtkWidget *tw = gtk_spin_button_new_with_range(1, 16, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(tw), g_prefs.tab_width);
-    row(g, r++, "Tab / indent size:", tw);
+    row(g, r++, "Indent size:", tw);
     g_signal_connect(tw, "value-changed", G_CALLBACK(on_tab_width), NULL);
 
     GtkWidget *rtabs = gtk_radio_button_new_with_label(NULL, i18n_translate("Tab character"));
-    GtkWidget *rsp   = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(rtabs), i18n_translate("Space characters"));
+    GtkWidget *rsp   = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(rtabs), i18n_translate("Space character(s)"));
     if (g_prefs.use_tabs) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rtabs), TRUE);
     else                  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rsp),   TRUE);
     s_ind_tw = tw; s_ind_rtabs = rtabs; s_ind_rsp = rsp;
@@ -2137,7 +2394,7 @@ static GtkWidget *page_searching(void)
     row(g, r++, "In-selection auto-check threshold (bytes):", is);
     g_signal_connect(is, "value-changed", G_CALLBACK(on_in_sel), NULL);
 
-    str_row(g, r++, "Search engine URL (%s = query):",
+    str_row(g, r++, "Set your search engine here:",
             g_prefs.search_engine_url, sizeof(g_prefs.search_engine_url));
 
     return g;
@@ -2148,17 +2405,17 @@ static GtkWidget *page_delimiter(void)
     GtkWidget *g = make_grid();
     int r = 0;
 
-    str_row(g, r++, "Open delimiter:",  g_prefs.delim_open,  sizeof(g_prefs.delim_open));
-    str_row(g, r++, "Close delimiter:", g_prefs.delim_close, sizeof(g_prefs.delim_close));
+    str_row(g, r++, "Open",  g_prefs.delim_open,  sizeof(g_prefs.delim_open));
+    str_row(g, r++, "Close", g_prefs.delim_close, sizeof(g_prefs.delim_close));
     make_check(g, r++, "Select across the entire document", g_prefs.delim_entire_doc, G_CALLBACK(on_delim_doc));
 
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_grid_attach(GTK_GRID(g), sep, 0, r++, 2, 1);
-    GtkWidget *lb = gtk_label_new(i18n_translate("Word characters"));
+    GtkWidget *lb = gtk_label_new(i18n_translate("Word character list"));
     gtk_widget_set_halign(lb, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), lb, 0, r++, 2, 1);
 
-    make_check(g, r++, "Use Scintilla default word characters", g_prefs.word_chars_use_default, G_CALLBACK(on_wc_default));
+    make_check(g, r++, "Use default Word character list as it is", g_prefs.word_chars_use_default, G_CALLBACK(on_wc_default));
     {
         GtkWidget *e = str_row(g, r++, "Extra word chars:",
                                g_prefs.word_chars, sizeof(g_prefs.word_chars));
@@ -2238,7 +2495,7 @@ static GtkWidget *page_toolbar(void)
     int r = 0;
 
     GtkWidget *h = gtk_label_new(NULL);
-    prefs_markup_bold(GTK_LABEL(h), "Icon colorization");
+    prefs_markup_bold(GTK_LABEL(h), "Colorization");
     gtk_widget_set_halign(h, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), h, 0, r++, 2, 1);
 
@@ -2288,7 +2545,7 @@ static GtkWidget *page_toolbar(void)
     g_signal_connect(well, "color-set", G_CALLBACK(on_tbc_custom), NULL);
     row(g, r++, "Custom color:", well);
 
-    make_check(g, r++, "Apply color to plugin icons",
+    make_check(g, r++, "Apply to plugin toolbar icons",
                g_prefs.toolbar_color_plugins, G_CALLBACK(on_tbc_plugins));
     make_check(g, r++, "Standard icons (mode-agnostic classic set)",
                g_prefs.toolbar_standard_icons, G_CALLBACK(on_tbc_standard));
@@ -2415,7 +2672,7 @@ static GtkWidget *page_cloud_link(void)
 
     GtkWidget *rb_none = npp_radio_new(NULL, i18n_translate("No Cloud"));
     GtkWidget *rb_path = npp_radio_new(rb_none,
-                                       "Set your cloud location path here:");
+                                       i18n_translate("Set your cloud location path here:"));
     GtkWidget *path_entry = gtk_entry_new();
     gtk_widget_set_hexpand(path_entry, TRUE);
     if (saved && *saved)
@@ -2429,7 +2686,7 @@ static GtkWidget *page_cloud_link(void)
     {   /* GAP-160 — entry + "…" chooser side by side + status line. */
         GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         GtkWidget *browse = gtk_button_new_with_label(i18n_translate("…"));
-        gtk_widget_set_tooltip_text(browse, "Choose folder");
+        gtk_widget_set_tooltip_text(browse, i18n_translate("Browse…"));
         npp_box_pack(GTK_BOX(hb), path_entry, TRUE, 0);
         npp_box_pack(GTK_BOX(hb), browse, FALSE, 0);
         gtk_grid_attach(GTK_GRID(g), hb, 0, r++, 2, 1);
@@ -2478,19 +2735,19 @@ static GtkWidget *page_performance(void)
     GtkWidget *g = make_grid();
     int r = 0;
 
-    make_check(g, r++, "Enable large-file mode",             g_prefs.large_file_enabled, G_CALLBACK(on_lf_enable));
+    make_check(g, r++, "Enable Large File Restriction (no syntax highlighting)",             g_prefs.large_file_enabled, G_CALLBACK(on_lf_enable));
 
     GtkWidget *sz = gtk_spin_button_new_with_range(1, 100000, 10);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(sz), g_prefs.large_file_size_mb);
-    row(g, r++, "Trigger at file size (MB):", sz);
+    row(g, r++, "Define Large File Size:", sz);
     g_signal_connect(sz, "value-changed", G_CALLBACK(on_lf_size), NULL);
 
     make_check(g, r++, "Suppress large-file warning dialog", g_prefs.large_file_suppress, G_CALLBACK(on_lf_suppress));
-    make_check(g, r++, "Disable word wrap for large files",  g_prefs.large_file_no_wrap, G_CALLBACK(on_lf_nowrap));
-    make_check(g, r++, "Allow auto-completion in large files", g_prefs.large_file_allow_autocomplete, G_CALLBACK(on_lf_allow_ac));
-    make_check(g, r++, "Allow smart highlight in large files", g_prefs.large_file_allow_smart_hilite, G_CALLBACK(on_lf_allow_sh));
-    make_check(g, r++, "Allow brace matching in large files",  g_prefs.large_file_allow_brace_match,  G_CALLBACK(on_lf_allow_bm));
-    make_check(g, r++, "Allow URL hot-spot clicks in large files", g_prefs.large_file_allow_url_click, G_CALLBACK(on_lf_allow_url));
+    make_check(g, r++, "Deactivate Word Wrap globally",  g_prefs.large_file_no_wrap, G_CALLBACK(on_lf_nowrap));
+    make_check(g, r++, "Allow Auto-Completion", g_prefs.large_file_allow_autocomplete, G_CALLBACK(on_lf_allow_ac));
+    make_check(g, r++, "Allow Smart Highlighting", g_prefs.large_file_allow_smart_hilite, G_CALLBACK(on_lf_allow_sh));
+    make_check(g, r++, "Allow Brace Match",  g_prefs.large_file_allow_brace_match,  G_CALLBACK(on_lf_allow_bm));
+    make_check(g, r++, "Allow URL Clickable Link", g_prefs.large_file_allow_url_click, G_CALLBACK(on_lf_allow_url));
 
     return g;
 }
@@ -2506,7 +2763,7 @@ static void backup_dir_update_status(void)
     const char *v = g_prefs.backup_custom_dir;
     if (!v[0]) {
         gtk_label_set_text(GTK_LABEL(s_backup_dir_status),
-                           "Using the default backup folder.");
+                           i18n_translate("Using the default backup folder."));
         return;
     }
     gchar *resolved = npp_backup_dir();
@@ -2586,7 +2843,7 @@ static GtkWidget *page_backup(void)
     GtkWidget *g = make_grid();
     int r = 0;
 
-    GtkWidget *chk = gtk_check_button_new_with_label("Enable auto-backup");
+    GtkWidget *chk = gtk_check_button_new_with_label(i18n_translate("Enable auto-backup"));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk), g_prefs.backup_enabled);
     gtk_grid_attach(GTK_GRID(g), chk, 0, r++, 2, 1);
     g_signal_connect(chk, "toggled", G_CALLBACK(on_backup_enabled), NULL);
@@ -2644,8 +2901,8 @@ static GtkWidget *page_backup(void)
     gtk_grid_attach(GTK_GRID(g), s_backup_dir_status, 0, r++, 2, 1);
     backup_dir_update_status();
 
-    GtkWidget *info = gtk_label_new("Backups are removed when the file "
-                                    "is saved or closed.");
+    GtkWidget *info = gtk_label_new(i18n_translate(
+        "Backups are removed when the file is saved or closed."));
     gtk_widget_set_halign(info, GTK_ALIGN_START);
     gtk_widget_set_margin_top(info, 8);
     gtk_label_set_line_wrap(GTK_LABEL(info), TRUE);
@@ -2690,6 +2947,29 @@ static void on_prefs_response(GtkDialog *dlg, gint r, gpointer d)
 
 static GPtrArray *s_tahoe_combos;   /* GtkComboBoxText*, for Reset refresh */
 
+/* GAP-200 (macOS eb39484 #358) — deliberate all-hidden still works, but
+ * is never silent: when every LIVE plugin button is Hidden, an orange
+ * note beside Reset to Defaults says the capsule won't appear. Stale
+ * conf rows don't count — hiding dead names must not trigger it. */
+static GtkWidget *s_tahoe_allhidden_note;
+
+static void tahoe_allhidden_note_refresh(void)
+{
+    if (!s_tahoe_allhidden_note) return;
+    int n = toolbar_tahoe_item_count();
+    int live = 0, hidden = 0;
+    for (int i = 0; i < n; i++) {
+        const char *gname, *iname; int place;
+        toolbar_tahoe_item_get(i, &gname, &iname, &place);
+        if (!gname || strcmp(gname, "Plugins") != 0) continue;
+        if (toolbar_tahoe_item_stale(i)) continue;
+        live++;
+        if (place == NPP_TB_PLACE_HIDDEN) hidden++;
+    }
+    gtk_widget_set_visible(s_tahoe_allhidden_note,
+                           live > 0 && hidden == live);
+}
+
 static void on_tahoe_place_changed(GtkComboBox *c, gpointer d)
 {
     (void)d;
@@ -2698,6 +2978,7 @@ static void on_tahoe_place_changed(GtkComboBox *c, gpointer d)
     int place = gtk_combo_box_get_active(c);
     if (group && name && place >= 0)
         toolbar_tahoe_set_placement(group, name, place);
+    tahoe_allhidden_note_refresh();
 }
 
 static void tahoe_page_refresh_combos(void)
@@ -2728,6 +3009,7 @@ static void on_tahoe_reset(GtkButton *b, gpointer d)
     (void)b; (void)d;
     toolbar_tahoe_reset();
     tahoe_page_refresh_combos();
+    tahoe_allhidden_note_refresh();
 }
 
 static GtkWidget *page_tahoe(void)
@@ -2740,10 +3022,12 @@ static GtkWidget *page_tahoe(void)
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_container_add(GTK_CONTAINER(v), title);
 
-    GtkWidget *help = gtk_label_new(
+    /* Translates through the macOS sentence (MacStrings 90457) via a
+     * kAliases entry — the English wording stays Linux's own. */
+    GtkWidget *help = gtk_label_new(i18n_translate(
         "Choose where each button appears in the Tahoe-inspired toolbar: "
         "on the group capsule (Toolbar), in the group's \xE2\x96\xBE "
-        "overflow menu, or Hidden.");
+        "overflow menu, or Hidden."));
     gtk_label_set_xalign(GTK_LABEL(help), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(help), TRUE);
     gtk_widget_add_css_class(help, "dim-label");
@@ -2762,7 +3046,9 @@ static GtkWidget *page_tahoe(void)
         toolbar_tahoe_item_get(i, &gname, &iname, &place);
         if (!cur_group || strcmp(cur_group, gname) != 0) {
             GtkWidget *gh = gtk_label_new(NULL);
-            gchar *esc = g_markup_escape_text(gname, -1);
+            /* Display copy only — cur_group and the "tb-group" data must
+             * stay raw English, they key the toolbar config. */
+            gchar *esc = g_markup_escape_text(i18n_translate(gname), -1);
             gchar *mk = g_strdup_printf("<b>%s</b>", esc);
             gtk_label_set_markup(GTK_LABEL(gh), mk);
             g_free(mk); g_free(esc);
@@ -2771,14 +3057,27 @@ static GtkWidget *page_tahoe(void)
             gtk_grid_attach(GTK_GRID(grid), gh, 0, row++, 2, 1);
             cur_group = gname;
         }
-        GtkWidget *lbl = gtk_label_new(iname);
+        GtkWidget *lbl;
+        if (toolbar_tahoe_item_stale(i)) {
+            /* GAP-200 — conf-file leftover no live plugin registers
+             * (renamed tooltip, uninstalled plugin, tooltip captured
+             * under another UI language): greyed with "(not loaded)"
+             * so users don't arrange dead rows (macOS eb39484, 90471). */
+            char *txt = g_strdup_printf("%s (%s)", iname,
+                                        i18n_translate("not loaded"));
+            lbl = gtk_label_new(txt);
+            g_free(txt);
+            gtk_widget_add_css_class(lbl, "dim-label");
+        } else {
+            lbl = gtk_label_new(iname);
+        }
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
         gtk_widget_set_margin_start(lbl, 16);
         gtk_widget_set_hexpand(lbl, TRUE);
         GtkWidget *combo = gtk_combo_box_text_new();
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), i18n_translate("Toolbar"));
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo),
-                                       "Overflow menu");
+                                       i18n_translate("Overflow menu"));
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), i18n_translate("Hidden"));
         gtk_combo_box_set_active(GTK_COMBO_BOX(combo), place);
         /* The snapshot strings die on the next item_count() — copy. */
@@ -2794,18 +3093,37 @@ static GtkWidget *page_tahoe(void)
     }
     gtk_container_add(GTK_CONTAINER(v), grid);
 
+    /* Reset + the GAP-200 all-hidden note side by side (macOS: "an
+     * orange note beside Reset to Defaults"). */
+    GtkWidget *rrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_margin_top(rrow, 8);
     GtkWidget *reset = gtk_button_new_with_label(i18n_translate("Reset to Defaults"));
-    gtk_widget_set_halign(reset, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(reset, 8);
     g_signal_connect(reset, "clicked", G_CALLBACK(on_tahoe_reset), NULL);
-    gtk_container_add(GTK_CONTAINER(v), reset);
+    npp_box_pack(GTK_BOX(rrow), reset, FALSE, 0);
+    {
+        GtkWidget *warn = gtk_label_new(NULL);
+        gchar *esc = g_markup_escape_text(i18n_translate(
+            "All plugin buttons are hidden, so the Plugins capsule is "
+            "not shown in the toolbar."), -1);
+        gchar *mk = g_strdup_printf(
+            "<span foreground=\"#e66100\">%s</span>", esc);
+        gtk_label_set_markup(GTK_LABEL(warn), mk);
+        g_free(mk); g_free(esc);
+        gtk_label_set_xalign(GTK_LABEL(warn), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(warn), TRUE);
+        gtk_widget_set_valign(warn, GTK_ALIGN_CENTER);
+        npp_box_pack(GTK_BOX(rrow), warn, TRUE, 0);
+        s_tahoe_allhidden_note = warn;
+    }
+    gtk_container_add(GTK_CONTAINER(v), rrow);
 
-    GtkWidget *note = gtk_label_new(
+    GtkWidget *note = gtk_label_new(i18n_translate(
         "Capsule changes apply after restart; the Plugins group updates "
-        "immediately.");
+        "immediately."));
     gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
     gtk_widget_add_css_class(note, "dim-label");
     gtk_container_add(GTK_CONTAINER(v), note);
+    tahoe_allhidden_note_refresh();
     return v;
 }
 
@@ -2938,7 +3256,7 @@ static void on_fa_add_custom(GtkButton *b, gpointer u)
     char *norm = fileassoc_normalize_input(raw);
     if (!norm) {
         gtk_label_set_text(GTK_LABEL(fa_status),
-                           "Not a valid extension — use e.g. \".foo\"");
+                           i18n_translate("Not a valid extension — use e.g. \".foo\""));
         return;
     }
     if (fileassoc_custom_add(norm)) {
@@ -2954,7 +3272,7 @@ static void on_fa_add_custom(GtkButton *b, gpointer u)
         g_free(mime);
     } else {
         gtk_label_set_text(GTK_LABEL(fa_status),
-                           "Already in the extension table");
+                           i18n_translate("Already in the extension table"));
     }
     g_free(norm);
 }
@@ -3008,7 +3326,7 @@ static GtkWidget *page_file_association(void)
     /* customize row — visible only for the customize category */
     fa_custom_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     fa_custom_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(fa_custom_entry), ".ext");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(fa_custom_entry), i18n_translate(".ext"));
     gtk_widget_set_hexpand(fa_custom_entry, TRUE);
     GtkWidget *add = gtk_button_new_with_label(i18n_translate("Add"));
     g_signal_connect(add, "clicked", G_CALLBACK(on_fa_add_custom), NULL);
@@ -3061,6 +3379,14 @@ void prefs_dialog_show(GtkWidget *parent)
         GTK_DIALOG_DESTROY_WITH_PARENT,
         i18n_translate("_Close"), GTK_RESPONSE_CLOSE,
         NULL);
+    /* GH #11/#9 — the titlebar X sends close-request, whose GTK4 default
+     * DESTROYS the window; s_prefs_dlg then dangled and the next open
+     * presented freed memory (no-op with Gtk-CRITICALs, the Style
+     * Configurator when its allocation reused the slab, or a crash).
+     * hide-on-close makes X behave like the Close button — the dialog
+     * hides and the singleton stays valid (styleeditor.c precedent;
+     * same class as the plugin DIALOG RULE). */
+    gtk_window_set_hide_on_close(GTK_WINDOW(s_prefs_dlg), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(s_prefs_dlg), 600, 500);
 
     /* Nudge the Close button 5px up and 10px left of its default

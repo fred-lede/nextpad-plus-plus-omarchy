@@ -26,6 +26,20 @@ typedef struct {
                                        * ~/.nextpad++/backup/ for crash
                                        * recovery — matches macOS
                                        * backupFilePath in session.plist. */
+    char         *recovered_from_name;/* GH #19 (macOS dfabea0) — for a tab
+                                       * recovered from an orphaned backup:
+                                       * the name it had before the crash.
+                                       * Save As suggests it instead of the
+                                       * "(recovered)" tab title. NULL
+                                       * otherwise; cleared on save. */
+    gboolean      dirty_from_backup;  /* GH #19 — buffer was loaded from a
+                                       * backup snapshot: the Scintilla save
+                                       * point is the backup text, NOT any
+                                       * file, so reaching it (undo back to
+                                       * the load point) must neither clear
+                                       * `modified` nor delete the backup —
+                                       * that file is the only copy. Cleared
+                                       * by a real save or a disk reload. */
     gboolean      modified;
     int           new_index;          /* "new N" label when filepath==NULL */
     gboolean      word_wrap;          /* per-tab word wrap state */
@@ -45,6 +59,11 @@ typedef struct {
                                        * used to visually flag related docs. */
     gboolean      pinned;             /* user-pinned tab — sticks at the top of the
                                        * doc list and survives Close All but This. */
+    gint64        last_edit;          /* GAP-194 (macOS lastEditDate, #354) —
+                                       * unix seconds of the last content
+                                       * change (creation time until the
+                                       * first edit); shown in the tab
+                                       * tooltip for untitled tabs. */
 } NppDoc;
 
 /* Initialise — call once, returns the GtkNotebook to embed in the window */
@@ -221,8 +240,6 @@ void   editor_display_section_centered(GtkWidget *sci, sptr_t pos_start,
                                        sptr_t pos_end, gboolean downwards);
 
 /* Incremental search bar (Ctrl+I) */
-void editor_incr_search_show(void);
-void editor_incr_search_close(void);
 
 /* Auto-Insert matched pairs engine (GAP-12) — invoked by the editor's
  * SCN_CHARADDED handler after `ch` was typed at the caret. */

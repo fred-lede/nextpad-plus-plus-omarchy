@@ -528,6 +528,12 @@ static void build_lang_list(void)
         g_strlcpy(L.stem, fn, sizeof(L.stem));
         char *dot = strrchr(L.stem, '.');
         if (dot) *dot = '\0';
+        /* Windows' user-editable translation TEMPLATE ships alongside the
+         * real catalogs and its header says name="English" — listing it
+         * put a second "English" in the language picker. Skip it, as
+         * macOS does (NppLocalizer.mm:510, f4e5dae); english.xml stays
+         * the one legitimate English row. */
+        if (!strcmp(L.stem, "english_customizable")) continue;
         char fpath[1024];
         snprintf(fpath, sizeof(fpath), "%s/%s", loc_dir(), fn);
         read_native_name(fpath, L.name, sizeof(L.name));
@@ -614,7 +620,14 @@ static char *xl_strip_accel(const char *s)
     for (const char *p = s ? s : ""; *p; p++) {
         if (*p == '&') {
             if (p[1] == '&') { g_string_append_c(o, '&'); p++; }
-            /* else: lone '&' is a mnemonic marker — drop it */
+            else if (p[1] == ' ' || p[1] == '\0')
+                /* GAP-192 (macOS cfd2fbd, issue #349): a SPACED ampersand
+                 * ("Ignore Case & Whole Word") is prose, not a mnemonic —
+                 * Win32 mnemonics always attach to the next character.
+                 * Dropping it made such titles unmatchable against their
+                 * XML rows (spelled "&&"). */
+                g_string_append_c(o, '&');
+            /* else: lone '&' before a letter is a mnemonic marker — drop */
         } else {
             g_string_append_c(o, *p);
         }
@@ -739,14 +752,33 @@ static void xl_elem_start(GMarkupParseContext *ctx, const char *elem,
          * exactly these; PanelTitle is deliberately excluded there). */
         g_hash_table_insert(p->out, g_strconcat("pm:", elem, NULL),
                             g_strdup(xl_attr(anames, avalues, "name")));
-    } else if (xl_attr(anames, avalues, "title") != NULL &&
-               strcmp(elem, "Item") != 0) {
+    } else if (strcmp(elem, "Item") != 0 &&
+               (xl_attr(anames, avalues, "title") != NULL ||
+                xl_in(p, "Dialog"))) {
         /* GAP-i18n — section elements carry their display text in a
          * `title` attribute (<Global title="General">, <Toolbar
          * title="Toolbar">, <Preference title="Preferences"> …); the
          * Preferences pane names translate through these. */
-        g_hash_table_insert(p->out, g_strconcat("title:", elem, NULL),
-                            g_strdup(xl_attr(anames, avalues, "title")));
+        const char *title = xl_attr(anames, avalues, "title");
+        if (title)
+            g_hash_table_insert(p->out, g_strconcat("title:", elem, NULL),
+                                g_strdup(title));
+        /* L10n sweep 2026-09-29 — macOS _parseDialogElement
+         * (NppLocalizer.mm:552) stores EVERY attribute of every dialog
+         * element as dlgattr:<elem>:<attr>; strings that live only in a
+         * non-title attribute (<PluginsAdminDlg titleUpdates="Updates">,
+         * the Find dialog's titleFind/titleReplace, …) were unreachable
+         * here. Dialog subtree only: MessageBox/MiscStrings are siblings
+         * of <Dialog> and keep their harvest-only routes above/below. */
+        if (xl_in(p, "Dialog")) {
+            for (int i = 0; anames[i]; i++) {
+                if (!avalues[i] || !avalues[i][0]) continue;
+                if (strcmp(anames[i], "title") == 0) continue;
+                g_hash_table_insert(p->out,
+                    g_strconcat("dlgattr:", elem, ":", anames[i], NULL),
+                    g_strdup(avalues[i]));
+            }
+        }
         /* fall through below for elements that ALSO nest Items — the
          * stack push at the end of this handler is shared. */
     } else if (strcmp(elem, "Item") == 0) {
@@ -770,8 +802,26 @@ static void xl_elem_start(GMarkupParseContext *ctx, const char *elem,
                      (id = xl_attr(anames, avalues, "id")))
                 /* GAP-182 — panel context menus, harvest-only. */
                 key = g_strconcat("pm:", parent, ":", id, NULL);
-            else if ((id = xl_attr(anames, avalues, "id")))
+            /* GAP-192 (macOS cfd2fbd #349) — the two sections the loader
+             * never read as their own families: they hold the dotted
+             * twins of commands whose Menu/Main wording has no ellipsis,
+             * and rank ABOVE dialogs in duplicate-English arbitration. */
+            else if (!strcmp(parent, "TrayIcon") &&
+                     (id = xl_attr(anames, avalues, "id")))
+                key = g_strconcat("tray:", id, NULL);
+            else if (!strcmp(parent, "Menu") &&
+                     xl_in(p, "FolderAsWorkspace") &&
+                     (id = xl_attr(anames, avalues, "id")))
+                key = g_strconcat("faw:", id, NULL);
+            else if ((id = xl_attr(anames, avalues, "id"))) {
                 key = g_strconcat("dlg:", parent, ":", id, NULL);
+                /* GAP-192 — mark Preference sub-pages so pass 1 can rank
+                 * them below generic dialogs ("__" keys never index). */
+                if (xl_in(p, "Preference"))
+                    g_hash_table_insert(p->out,
+                        g_strconcat("__prefpage:", parent, NULL),
+                        g_strdup("1"));
+            }
         }
         if (key)
             g_hash_table_insert(p->out, key, g_strdup(name));
@@ -847,7 +897,16 @@ static GPtrArray *xl_specs(const char *str)
 
 static gboolean xl_specs_match(const char *a, const char *b)
 {
-    GPtrArray *sa = xl_specs(a), *sb = xl_specs(b);
+    /* Case-fold BOTH sides before tokenizing: the key side is
+     * xl_normalize'd (lowercased), so an uppercase specifier in the
+     * English ("%Y-%m-%d %H:%M") tokenized differently from its own
+     * translation ("%h" parses as a length MODIFIER, "%H" as a
+     * conversion char) and the row was silently dropped. Folding first
+     * makes both sides tokenize identically; the guard's job is
+     * count+shape, which case-folding keeps. */
+    char *fa = g_ascii_strdown(a, -1), *fb = g_ascii_strdown(b, -1);
+    GPtrArray *sa = xl_specs(fa), *sb = xl_specs(fb);
+    g_free(fa); g_free(fb);
     gboolean ok = sa->len == sb->len;
     for (guint i = 0; ok && i < sa->len; i++)
         ok = strcmp(g_ptr_array_index(sa, i), g_ptr_array_index(sb, i)) == 0;
@@ -1066,6 +1125,20 @@ static const struct { const char *key; const char *xml; } kAliases[] = {
     { "line",                           "dlg:GoToLine:2007" },
     { "offset",                         "dlg:GoToLine:2008" },
     { "go",                             "dlg:GoToLine:1" },
+    /* Preferences ▸ Auto-Completion — our label carries a colon, the
+     * catalog item (6869) doesn't; every other string on that page
+     * auto-pairs through the Pass-1 harvest. */
+    { "insert selection:",              "dlg:AutoCompletion:6869" },
+    /* Help menu — the English label carries "Linux" (user request
+     * 2026-09-29); other locales show their generic cmd:47002
+     * "Nextpad++ Project Page" translation. */
+    { "nextpad++ linux project page",   "cmd:47002" },
+    /* Preferences ▸ Tahoe — the help paragraph keeps Linux wording
+     * ("Tahoe-inspired toolbar": there is no Liquid Glass here) but
+     * translates through the macOS sentence, MacStrings 90457. */
+    { "choose where each button appears in the tahoe-inspired toolbar: "
+      "on the group capsule (toolbar), in the group's \xe2\x96\xbe "
+      "overflow menu, or hidden.",      "dlg:MacStrings:90457" },
     /* Preferences panes */
     { "preferences",                    "title:Preference" },
     { "general",                        "title:Global" },
@@ -1092,6 +1165,80 @@ static gboolean xl_is_harvest(const char *key)
            g_str_has_prefix(key, "colext:") || g_str_has_prefix(key, "misc:");
 }
 
+/* GAP-192 (macOS cfd2fbd #349) — rank of a pass-1 key's section for
+ * duplicate-English arbitration: when the same English text exists under
+ * several ids, the section most likely to carry its GENERIC meaning must
+ * supply the translation — menu commands and dialog buttons before
+ * preference sub-items. Lower wins. Preference sub-pages rank below
+ * generic dialogs; membership comes from the parse-time __prefpage:
+ * markers (hardcoding english.xml's <Preference> child list would drift
+ * with catalog updates). */
+static int xl_section_tier(const char *key, GHashTable *eng)
+{
+    if (g_str_has_prefix(key, "cmd:"))     return 0;
+    if (g_str_has_prefix(key, "menu:") ||
+        g_str_has_prefix(key, "submenu:")) return 1;
+    if (g_str_has_prefix(key, "tabbar"))   return 2;  /* tabbar: + tabbar_alt: */
+    if (g_str_has_prefix(key, "tray:") ||
+        g_str_has_prefix(key, "faw:"))     return 3;
+    if (g_str_has_prefix(key, "dlg:")) {
+        if (g_str_has_prefix(key, "dlg:MacStrings:")) return 5;
+        const char *elem  = key + 4;
+        const char *colon = strchr(elem, ':');
+        if (colon && eng) {
+            char *mark = g_strdup_printf("__prefpage:%.*s",
+                                         (int)(colon - elem), elem);
+            gboolean pref = g_hash_table_contains(eng, mark);
+            g_free(mark);
+            if (pref) return 6;
+        }
+        return 4;
+    }
+    return 8;
+}
+
+static gint xl_tier_cmp(gconstpointer a, gconstpointer b, gpointer eng)
+{
+    int ta = xl_section_tier(a, eng), tb = xl_section_tier(b, eng);
+    if (ta != tb) return ta - tb;
+    return strcmp(a, b);
+}
+
+/* GAP-192 — context-bound rows whose bare-word English must never be
+ * indexed by text: Auto-Insert's matched-pair CHARACTERS ("Open"/"Close"
+ * → German "links"/"rechts"), delimiter chars, UDL comment/fold
+ * keywords. macOS v1.1.1 shipped "rechts" on every Close button when
+ * hash order let 6859 win; our sorted-overwrite build had the same
+ * class of arbitrary winner. If a panel ever wraps these strings, it
+ * must look the row up by id, not by English. */
+static gboolean xl_quarantined(const char *key)
+{
+    static const char *const q[] = {
+        "dlg:AutoCompletion:6858", "dlg:AutoCompletion:6859",
+        /* npplnx-5g7 follow-up — the delimiter CHARACTER rows live under
+         * <Preference><Delimiter> (fr "Début"/"Fin", de "Anfang"/"Ende");
+         * the old Scintillas keys matched nothing (that section's
+         * 6252/6255 are "Non-Printing Characters"/"Codepoint"). Latent
+         * only: the tier-0 cmd rows win "open"/"close" first anyway. */
+        "dlg:Delimiter:6252",      "dlg:Delimiter:6255",
+        "dlg:Comment:23122",       "dlg:Comment:23123",
+        "dlg:Comment:23323",       "dlg:Comment:23325",
+        /* GAP-193 follow-up — per-dialog OK rows that Windows localizes
+         * as ACTION verbs: ColumnEditor's is German "Ausfüh&ren" (Run) —
+         * and it sorted first among the tier-4 "OK" rows, so every
+         * generic OK button ("_OK" in About and prompt dialogs) rendered
+         * as "Ausführen"; StylerDialog's is French "Enregistrer" (Save).
+         * Context-bound → never index by text; the generic "ok" entry is
+         * PINNED to dlg:ShortcutMapperSubDialg:1 below (kPinned), whose
+         * value is the plain OK in every catalog. macOS shares this
+         * collision (no quarantine there) — backport candidate. */
+        "dlg:ColumnEditor:1", "dlg:StylerDialog:1",
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(q); i++)
+        if (!strcmp(key, q[i])) return TRUE;
+    return FALSE;
+}
+
 void i18n_build_translation(const char *stem)
 {
     if (s_xlate) g_hash_table_destroy(s_xlate);
@@ -1112,18 +1259,52 @@ void i18n_build_translation(const char *stem)
          * Sorted keys everywhere: with colliding normalized English the
          * winner must never depend on hash order (the nondeterminism
          * macOS Phase 2 fixed). */
-        GList *keys = g_list_sort(g_hash_table_get_keys(eng),
-                                  (GCompareFunc)strcmp);
+        GList *keys = g_list_sort_with_data(g_hash_table_get_keys(eng),
+                                            xl_tier_cmp, eng);
 
-        /* Pass 1 — Menu / Dialog / TabBar entries (overwrite, sorted). */
+        /* Pass 1 — deterministic (GAP-192, macOS cfd2fbd #349).
+         * english.xml holds 160+ English strings claimed by more than
+         * one id ("Close" ×12: the menu command, several dialog buttons,
+         * and Auto-Insert's matched-pair setting whose German is
+         * "rechts"). The map is keyed by normalized English, so exactly
+         * one contender wins — the old sorted-OVERWRITE build crowned
+         * the alphabetically LAST key: deterministic but semantically
+         * arbitrary, silently re-rolled by any key-set change. Keys are
+         * now visited in (sectionTier, key) order with FIRST write
+         * winning, so the winner is stable AND sensible by construction;
+         * harvest sections still join in pass 3 (fill-gaps), and
+         * context-bound rows never enter at all (xl_quarantined). Ties
+         * within a tier break by key order — same-tier duplicates are
+         * synonyms of the same meaning, any is fine, stably. */
+        /* Pinned winners (GAP-193 follow-up) — english texts whose
+         * pass-1 arbitration cannot be trusted because sibling rows
+         * localize the same English as action verbs (see xl_quarantined).
+         * Seeded before pass 1, so first-write-wins keeps them. */
+        static const struct { const char *norm; const char *xml; } kPinned[] = {
+            { "ok", "dlg:ShortcutMapperSubDialg:1" },
+            /* npplnx-5g7 — "Default" must mean the generic adjective
+             * (6248, <Scintillas2>), not the 6154 family whose
+             * normalized English also folds to "default" but whose
+             * translations carry "(mono-instance)" ("Par défaut
+             * (instance unique)"): the Indent-Settings "[%s]" row and
+             * the font-quality combo both read this key. */
+            { "default", "dlg:Scintillas2:6248" },
+        };
+        for (gsize pi = 0; pi < G_N_ELEMENTS(kPinned); pi++) {
+            const char *tval = g_hash_table_lookup(tgt, kPinned[pi].xml);
+            if (tval && tval[0])
+                xl_insert(s_xlate, g_strdup(kPinned[pi].norm), tval, FALSE);
+        }
+
         for (GList *l = keys; l; l = l->next) {
             const char *key = l->data;
             if (key[0] == '_' && key[1] == '_') continue;   /* metadata */
             if (xl_is_harvest(key)) continue;               /* pass 3 */
+            if (xl_quarantined(key)) continue;              /* never by text */
             const char *eval = g_hash_table_lookup(eng, key);
             const char *tval = g_hash_table_lookup(tgt, key);
             if (!tval || !tval[0]) continue;
-            xl_insert(s_xlate, xl_normalize(eval), tval, TRUE);
+            xl_insert(s_xlate, xl_normalize(eval), tval, FALSE);
         }
 
         /* Pass 3 — reuse-harvest sections, fill-gaps only, in fixed
@@ -1201,9 +1382,48 @@ const char *i18n_translate(const char *english)
     if (!s_xlate || g_hash_table_size(s_xlate) == 0) return english;
     char *norm = xl_normalize(english);
     const char *t = g_hash_table_lookup(s_xlate, norm);
+    /* GAP-192 — ellipsis fallback (macOS cfd2fbd #349): "…"-suffixed
+     * titles retry dotless, bridging HIG wording to the Windows rows
+     * ("Find in Files…" → cmd 43013 "Find in Fi&les"). The translated
+     * value keeps whatever the translator wrote. xl_normalize already
+     * folded "..." to "…" (UTF-8 E2 80 A6, 3 bytes). */
+    if (!t) {
+        size_t n = strlen(norm);
+        if (n > 3 && memcmp(norm + n - 3, "\xe2\x80\xa6", 3) == 0) {
+            norm[n - 3] = '\0';
+            g_strchomp(norm);
+            if (strlen(norm) > 1)
+                t = g_hash_table_lookup(s_xlate, norm);
+        }
+    }
+    /* L10n sweep 2026-09-29 — trailing-colon fallback, same idea as the
+     * ellipsis retry above: Linux bakes ":" into grid labels ("Toolbar
+     * icon size:") while the catalog rows are colonless (macOS passes
+     * the bare string, PreferencesWindowController.mm:3246). On a hit
+     * the re-suffixed value is CACHED in s_xlate under the caller's
+     * normalized key, so the returned pointer has table lifetime like
+     * every other result and later lookups hit directly. */
+    if (!t) {
+        size_t n = strlen(norm);
+        if (n > 1 && norm[n - 1] == ':') {
+            norm[n - 1] = '\0';
+            g_strchomp(norm);
+            const char *base = norm[0]
+                ? g_hash_table_lookup(s_xlate, norm) : NULL;
+            if (base) {
+                char *key = xl_normalize(english);
+                char *val = g_strconcat(base, ":", NULL);
+                g_hash_table_insert(s_xlate, key, val);  /* takes both */
+                t = val;
+            }
+        }
+    }
     g_free(norm);
     return t ? t : english;     /* translated value lives in s_xlate */
 }
+
+static GMenuModel *s_live_menu_model;   /* see i18n.h */
+void i18n_menu_set_live_model(GMenuModel *m) { s_live_menu_model = m; }
 
 GMenuModel *i18n_translate_menu(GMenuModel *src)
 {
@@ -1254,9 +1474,17 @@ GMenuModel *i18n_translate_menu(GMenuModel *src)
         GMenuLinkIter *li = g_menu_model_iterate_item_links(src, i);
         const char *lname; GMenuModel *lmodel;
         while (g_menu_link_iter_get_next(li, &lname, &lmodel)) {
-            GMenuModel *tsub = i18n_translate_menu(lmodel);
-            g_menu_item_set_link(item, lname, tsub);
-            g_object_unref(tsub);
+            if (lmodel == s_live_menu_model) {
+                /* Shared live section (update badge): linked as-is so
+                 * in-place mutations reach the DISPLAYED menu without a
+                 * model swap; its items arrive pre-translated from the
+                 * owner (main.c rebuild_updates_section). */
+                g_menu_item_set_link(item, lname, lmodel);
+            } else {
+                GMenuModel *tsub = i18n_translate_menu(lmodel);
+                g_menu_item_set_link(item, lname, tsub);
+                g_object_unref(tsub);
+            }
             g_object_unref(lmodel);
         }
         g_object_unref(li);

@@ -227,13 +227,7 @@ static int next_untitled_index(void)
     return n + 1;  /* unreachable in practice */
 }
 
-/* Incremental search bar */
-#define INCR_INDICATOR 9
 static GtkWidget    *s_editor_container;
-static GtkWidget    *s_search_bar;
-static GtkWidget    *s_search_entry;
-static GtkWidget    *s_search_case;
-static Sci_Position  s_incr_match_end = -1;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -321,6 +315,9 @@ static gboolean reload_doc_from_disk_with_enc(NppDoc *doc,
                                               char **err_msg)
 {
     if (err_msg) *err_msg = NULL;
+    doc->dirty_from_backup = FALSE;   /* GH #19 — buffer will match disk;
+                                       * the reload's savepoint then cleans
+                                       * the stale backup as before. */
     gchar  *contents = NULL;
     gsize   len      = 0;
     GError *err      = NULL;
@@ -769,7 +766,7 @@ static gboolean on_sci_colsel_key(GtkEventControllerKey *ctl, guint keyval,
 /* and scroll changes; a plain double-click on a marked range opens    */
 /* the URL. Style follows the Cloud-and-Link prefs.                    */
 /* ================================================================== */
-#define NPP_LINK_INDICATOR 19
+#define NPP_LINK_INDICATOR NPP_INDIC_LINK   /* npp_scintilla_ids.h */
 
 static void link_indicator_configure(GtkWidget *sci)
 {
@@ -1319,23 +1316,11 @@ static void setup_sci(GtkWidget *sci)
     sci_msg(sci, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERTAIL,   SC_MARK_LCORNER);
     /* Show a line below contracted folds */
     sci_msg(sci, SCI_SETFOLDFLAGS, SC_FOLDFLAG_LINEAFTER_CONTRACTED, 0);
-    /* Mark-style indicators 0–4: ROUNDBOX with semi-transparent fill */
-    static const int mark_colors[5] = {
-        0x00FFFF, /* yellow  (BGR) */
-        0x00FF00, /* cyan    (BGR) */
-        0xFF8000, /* blue    (BGR) */
-        0x0080FF, /* orange  (BGR) */
-        0x8000FF, /* magenta (BGR) */
-    };
-    for (int k = 0; k < 5; k++) {
-        sci_msg(sci, SCI_INDICSETSTYLE, (uptr_t)k, INDIC_ROUNDBOX);
-        sci_msg(sci, SCI_INDICSETFORE,  (uptr_t)k, mark_colors[k]);
-        sci_msg(sci, SCI_INDICSETALPHA, (uptr_t)k, 100);
-    }
-    /* Indicator 9: incremental search highlight (green) */
-    sci_msg(sci, SCI_INDICSETSTYLE, INCR_INDICATOR, INDIC_ROUNDBOX);
-    sci_msg(sci, SCI_INDICSETFORE,  INCR_INDICATOR, 0x00CC44); /* BGR green */
-    sci_msg(sci, SCI_INDICSETALPHA, INCR_INDICATOR, 130);
+    /* npplnx-8pu.6 — no host styling on indicators 0-4 and 9 any more.
+     * 0-4 were a pre-21..25 mark-style remnant that nothing ever filled;
+     * 9 belonged to a search bar with no entry point. 9 is the FIRST id
+     * NPPM_ALLOCATEINDICATOR hands out, so the stale style leaked onto
+     * the first allocator-honest plugin (runtime-confirmed, IdProbe). */
     /* GAP-166 (GH #5) — rectangular-selection virtual space is always on
      * (Alt-drag column selections extend past line ends); user-accessible
      * virtual space only when the pref says so. macOS EditorView.mm
@@ -1543,19 +1528,43 @@ static void cb_tabmenu_copy_path(GtkButton *m, gpointer d) {
     npp_clipboard_set_text(doc->filepath);
 }
 
+/* y2m.10 — the tab armed by a middle-button press; the release closes
+ * it only while the pointer is still over the same tab. */
+static GtkWidget *s_mclick_armed_sci = NULL;
+
+static void on_tab_button_released(GtkGestureClick *gesture, int n_press,
+                                   double x, double y, gpointer d)
+{
+    (void)n_press;
+    GtkWidget *sci = GTK_WIDGET(d);
+    guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
+    if (button != 2) return;
+    gboolean armed = (s_mclick_armed_sci == sci);
+    s_mclick_armed_sci = NULL;
+    if (!armed) return;
+    GtkWidget *box = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (x < 0 || y < 0 ||
+        x >= gtk_widget_get_width(box) || y >= gtk_widget_get_height(box))
+        return;                      /* dragged off — cancel */
+    editor_close_sci(sci);
+}
+
 static void on_tab_button_press(GtkGestureClick *gesture, int n_press,
                                 double x, double y, gpointer d)
 {
     GtkWidget *sci = GTK_WIDGET(d);
     guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
 
-    /* Middle-click closes this tab. GAP-103: close the exact widget, not
-     * sci_page_num()→editor_close_page(). The former is an index in the
-     * tab's OWN notebook while the latter resolves indices against the
-     * PRIMARY one, so in a split view middle-clicking a secondary tab
-     * closed whatever primary tab happened to share that index. */
+    /* Middle-click closes this tab — npplnx-y2m.10 (macOS d8c6e5d,
+     * upstream #352/PR #407): gated on the SAME pref as the
+     * double-click gesture, and armed on press / closed on RELEASE
+     * while the pointer is still over the tab, so dragging off
+     * cancels. (GAP-103 still applies: close the exact widget — in a
+     * split view an index against the primary notebook closes the
+     * wrong tab.) With the pref off, middle clicks pass through. */
     if (button == 2) {
-        editor_close_sci(sci);
+        if (g_prefs.double_click_tab_close)
+            s_mclick_armed_sci = sci;
         return;
     }
 
@@ -2050,6 +2059,36 @@ const char *editor_doc_display_name(const NppDoc *doc, char *buf, size_t n)
     return buf;
 }
 
+/* GAP-194 (macOS 556e143, issue #354) — tab tooltip, resolved at DISPLAY
+ * time so Save As / renames and the untitled timestamp are always
+ * current: a saved file shows its full path (what the window title shows
+ * for the active tab); an untitled tab shows its name plus when it last
+ * changed — the info Windows Notepad++ offers for a buffer with no path.
+ * One handler covers both hosts: the same tab-box moves between the
+ * notebook slot and the Tahoe tabstrip (tabstrip_host_page). */
+static gboolean on_tab_query_tooltip(GtkWidget *w, gint x, gint y,
+                                     gboolean keyboard, GtkTooltip *tip,
+                                     gpointer user)
+{
+    (void)w; (void)x; (void)y; (void)keyboard;
+    NppDoc *doc = doc_of_sci(GTK_WIDGET(user));
+    if (!doc) return FALSE;
+    if (doc->filepath && *doc->filepath) {
+        gtk_tooltip_set_text(tip, doc->filepath);
+        return TRUE;
+    }
+    char name[128];
+    editor_doc_display_name(doc, name, sizeof(name));
+    GDateTime *dt = g_date_time_new_from_unix_local(doc->last_edit);
+    gchar *when = dt ? g_date_time_format(dt, "%x %R") : NULL;
+    gchar *text = g_strdup_printf("%s\n%s", name, when ? when : "");
+    gtk_tooltip_set_text(tip, text);
+    g_free(text);
+    g_free(when);
+    if (dt) g_date_time_unref(dt);
+    return TRUE;
+}
+
 static GtkWidget *make_tab_label(NppDoc *doc, GtkWidget *sci)
 {
     char buf[128];
@@ -2064,8 +2103,13 @@ static GtkWidget *make_tab_label(NppDoc *doc, GtkWidget *sci)
         GtkGesture *gc = gtk_gesture_click_new();
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gc), 0); /* any button */
         g_signal_connect(gc, "pressed", G_CALLBACK(on_tab_button_press), sci);
+        g_signal_connect(gc, "released", G_CALLBACK(on_tab_button_released), sci);
         gtk_widget_add_controller(box, GTK_EVENT_CONTROLLER(gc));
     }
+    /* GAP-194 — dynamic tab tooltip (full path / untitled info). */
+    gtk_widget_set_has_tooltip(box, TRUE);
+    g_signal_connect(box, "query-tooltip",
+                     G_CALLBACK(on_tab_query_tooltip), sci);
     /* Tab labels: 10pt absolute — kept absolute so the size is stable
      * across themes/font settings. Text colour is set via CSS
      * (install_tab_color_css) so the per-tab colour feature still works.
@@ -2530,6 +2574,24 @@ void editor_auto_insert_on_char(GtkWidget *sci, int ch)
         return;
     }
 
+    /* 2b. User-defined matched pairs (macOS kPrefAutoInsertUserPairs
+     * loop / Windows UserDefinePair): typed char equals a pair's open
+     * char and the next char is blank → insert the close char, caret
+     * stays put. No type-through tracking, matching both references. */
+    for (int i = 0; i < 3; i++) {
+        if (!g_prefs.ai_user_open[i] || !g_prefs.ai_user_close[i]) continue;
+        if ((char)ch != g_prefs.ai_user_open[i]) continue;
+        char nx = (char)sci_msg(sci, SCI_GETCHARAT, (uptr_t)cur, 0);
+        sptr_t dlen = sci_msg(sci, SCI_GETLENGTH, 0, 0);
+        if (nx == ' ' || nx == '\t' || nx == '\n' || nx == '\r' ||
+            nx == '\0' || cur == dlen) {
+            char ubuf[2] = { g_prefs.ai_user_close[i], 0 };
+            sci_msg(sci, SCI_INSERTTEXT, (uptr_t)cur, (sptr_t)ubuf);
+            sci_msg(sci, SCI_GOTOPOS, (uptr_t)cur, 0);
+            return;
+        }
+    }
+
     /* 3. Matched-pair insertion. */
     char closer = 0;
     gboolean is_quote = FALSE;
@@ -2844,6 +2906,12 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
     unsigned int code = n->nmhdr.code;
 
     if (code == SCN_SAVEPOINTREACHED) {
+        /* GH #19 (macOS dfabea0) — a buffer restored/recovered from a
+         * backup has its save point at the BACKUP text, not any file:
+         * undoing back to the load point must not mark it clean, and
+         * must never delete the backup (the only copy of the text). */
+        if (doc->dirty_from_backup)
+            return;
         doc->modified = FALSE;
         backup_clean(doc);
         /* GAP-42: native change history converts modified→saved on the
@@ -2995,6 +3063,8 @@ brace_done:;
         maintain_indentation(sci, n->ch);
     } else if (code == SCN_MODIFIED &&
                (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) {
+        /* GAP-194 — tab-tooltip timestamp for untitled tabs (#354). */
+        doc->last_edit = g_get_real_time() / G_USEC_PER_SEC;
         auto_insert_track_modified(sci,
             (Sci_Position)n->position, (Sci_Position)n->length,
             (n->modificationType & SC_MOD_INSERTTEXT) != 0);
@@ -3020,6 +3090,25 @@ brace_done:;
          * the panel is hidden, so this is essentially free in steady state. */
         extern void main_mdpreview_notify_changed(void);
         main_mdpreview_notify_changed();
+    } else if (code == SCN_AUTOCSELECTION) {
+        /* GH #13 — "Insert Selection: TAB / ENTER" (Windows
+         * NppNotification.cpp SCN_AUTOCSELECTION / macOS EditorView.mm
+         * 5666): if the accept key the user pressed is disabled, cancel
+         * the completion and perform the key's normal edit instead —
+         * SCN_AUTOCSELECTION fires BEFORE the insertion, so the cancel
+         * vetoes it. Skip path completion (separator '\n'): those lists
+         * must still accept on TAB/ENTER. */
+        if (sci_msg(sci, SCI_AUTOCGETSEPARATOR, 0, 0) != '\n') {
+            if (n->listCompletionMethod == SC_AC_TAB &&
+                !g_prefs.ac_insert_tab) {
+                sci_msg(sci, SCI_AUTOCCANCEL, 0, 0);
+                sci_msg(sci, SCI_TAB, 0, 0);
+            } else if (n->listCompletionMethod == SC_AC_NEWLINE &&
+                       !g_prefs.ac_insert_enter) {
+                sci_msg(sci, SCI_AUTOCCANCEL, 0, 0);
+                sci_msg(sci, SCI_NEWLINE, 0, 0);
+            }
+        }
     } else if (code == SCN_MACRORECORD) {
         macro_on_record((unsigned int)n->message, n->wParam, n->lParam);
     }
@@ -3219,92 +3308,6 @@ static gboolean ask_save(NppDoc *doc)
     return ask_save_full(doc, NULL);
 }
 
-/* ------------------------------------------------------------------ */
-/* Incremental search helpers                                          */
-/* ------------------------------------------------------------------ */
-
-static void incr_search_do(void)
-{
-    NppDoc *doc = editor_current_doc();
-    if (!doc) return;
-    const char *needle = gtk_entry_get_text(GTK_ENTRY(s_search_entry));
-
-    sptr_t doclen = sci_msg(doc->sci, SCI_GETLENGTH, 0, 0);
-    sci_msg(doc->sci, SCI_SETINDICATORCURRENT, INCR_INDICATOR, 0);
-    sci_msg(doc->sci, SCI_INDICATORCLEARRANGE, 0, doclen);
-    s_incr_match_end = -1;
-
-    if (!needle || !*needle) return;
-
-    gboolean cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_search_case));
-    sci_msg(doc->sci, SCI_SETSEARCHFLAGS, cs ? SCFIND_MATCHCASE : 0, 0);
-
-    Sci_Position caret = (Sci_Position)sci_msg(doc->sci, SCI_GETCURRENTPOS, 0, 0);
-    Sci_Position first_match      = -1;
-    Sci_Position first_after_caret = -1;
-    Sci_Position first_end         = -1;
-    gsize needle_len = strlen(needle);
-
-    for (Sci_Position pos = 0; pos < doclen; ) {
-        sci_msg(doc->sci, SCI_SETTARGETSTART, (uptr_t)pos, 0);
-        sci_msg(doc->sci, SCI_SETTARGETEND,   (uptr_t)doclen, 0);
-        sptr_t found = sci_msg(doc->sci, SCI_SEARCHINTARGET, (uptr_t)needle_len, (sptr_t)needle);
-        if (found < 0) break;
-        Sci_Position end = (Sci_Position)sci_msg(doc->sci, SCI_GETTARGETEND, 0, 0);
-        sci_msg(doc->sci, SCI_INDICATORFILLRANGE, (uptr_t)found, (sptr_t)(end - found));
-        if (first_match < 0) { first_match = found; first_end = end; }
-        if (first_after_caret < 0 && found >= caret) { first_after_caret = found; first_end = end; }
-        pos = (end > pos) ? end : pos + 1;
-    }
-
-    Sci_Position goto_pos = (first_after_caret >= 0) ? first_after_caret
-                          : (first_match      >= 0) ? first_match : -1;
-    if (goto_pos >= 0) {
-        s_incr_match_end = first_end;
-        sci_msg(doc->sci, SCI_GOTOPOS, (uptr_t)goto_pos, 0);
-        sci_msg(doc->sci, SCI_SCROLLCARET, 0, 0);
-    }
-}
-
-static void incr_search_next(void)
-{
-    NppDoc *doc = editor_current_doc();
-    if (!doc) return;
-    const char *needle = gtk_entry_get_text(GTK_ENTRY(s_search_entry));
-    if (!needle || !*needle) return;
-
-    gboolean cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_search_case));
-    sci_msg(doc->sci, SCI_SETSEARCHFLAGS, cs ? SCFIND_MATCHCASE : 0, 0);
-    sptr_t doclen = sci_msg(doc->sci, SCI_GETLENGTH, 0, 0);
-    gsize needle_len = strlen(needle);
-
-    Sci_Position from = (s_incr_match_end >= 0) ? s_incr_match_end : 0;
-    sci_msg(doc->sci, SCI_SETTARGETSTART, (uptr_t)from, 0);
-    sci_msg(doc->sci, SCI_SETTARGETEND,   (uptr_t)doclen, 0);
-    sptr_t found = sci_msg(doc->sci, SCI_SEARCHINTARGET, (uptr_t)needle_len, (sptr_t)needle);
-    if (found < 0) {
-        /* wrap around */
-        sci_msg(doc->sci, SCI_SETTARGETSTART, 0, 0);
-        sci_msg(doc->sci, SCI_SETTARGETEND,   (uptr_t)doclen, 0);
-        found = sci_msg(doc->sci, SCI_SEARCHINTARGET, (uptr_t)needle_len, (sptr_t)needle);
-    }
-    if (found >= 0) {
-        s_incr_match_end = (Sci_Position)sci_msg(doc->sci, SCI_GETTARGETEND, 0, 0);
-        sci_msg(doc->sci, SCI_GOTOPOS, (uptr_t)found, 0);
-        sci_msg(doc->sci, SCI_SCROLLCARET, 0, 0);
-    }
-}
-
-static gboolean on_search_entry_key(GtkEventControllerKey *ctl, guint keyval,
-                                    guint keycode, GdkModifierType state,
-                                    gpointer d)
-{
-    (void)ctl; (void)keycode; (void)state; (void)d;
-    if (keyval == GDK_KEY_Escape) { editor_incr_search_close(); return TRUE; }
-    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)
-        { incr_search_next(); return TRUE; }
-    return FALSE;
-}
 
 /* ------------------------------------------------------------------ */
 /* Public API                                                         */
@@ -3505,32 +3508,6 @@ GtkWidget *editor_init(GtkWidget *window)
      * editor_make_tab_controls(). */
     editor_new_doc();
 
-    /* Incremental search bar — hidden by default, shown via Ctrl+I */
-    s_search_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    GtkWidget *lbl  = gtk_label_new("Find:");
-    s_search_entry  = gtk_entry_new();
-    gtk_entry_set_width_chars(GTK_ENTRY(s_search_entry), 30);
-    s_search_case   = gtk_check_button_new_with_label("Match case");
-    GtkWidget *close_btn = gtk_button_new_with_label("✕");
-    gtk_widget_set_tooltip_text(close_btn, "Close (Escape)");
-    npp_box_pack(GTK_BOX(s_search_bar), lbl, FALSE, 4);
-    npp_box_pack(GTK_BOX(s_search_bar), s_search_entry, FALSE, 0);
-    npp_box_pack(GTK_BOX(s_search_bar), s_search_case, FALSE, 4);
-    npp_box_pack_end(GTK_BOX(s_search_bar), close_btn, FALSE, 4);
-    g_signal_connect_swapped(s_search_entry, "changed",        G_CALLBACK(incr_search_do),  NULL);
-    {
-        GtkEventController *kc = gtk_event_controller_key_new();
-        g_signal_connect(kc, "key-pressed", G_CALLBACK(on_search_entry_key), NULL);
-        gtk_widget_add_controller(s_search_entry, kc);
-    }
-    g_signal_connect_swapped(s_search_case,  "toggled",        G_CALLBACK(incr_search_do),  NULL);
-    g_signal_connect_swapped(close_btn,      "clicked",        G_CALLBACK(editor_incr_search_close), NULL);
-
-    /* Hide the incremental search bar by default — GTK4 widgets are
-     * visible on creation, so it must be explicitly hidden or it shows on
-     * every launch. Toggled via editor_incr_search_show / _close (Ctrl+I). */
-    gtk_widget_set_visible(s_search_bar, FALSE);
-
     /* Split-view scaffolding (#3 — mirrors macOS hSplit{ vSplit{ primary |
      * secV }, secH }). The primary notebook is the start child of a
      * horizontal GtkPaned, which is the start child of a vertical GtkPaned.
@@ -3575,7 +3552,6 @@ GtkWidget *editor_init(GtkWidget *window)
     npp_box_pack(GTK_BOX(s_editor_container), s_tabstrip, FALSE, 0);
     npp_box_pack(GTK_BOX(s_editor_container), s_split_h, TRUE, 0);
     editor_tabstrip_sync();   /* apply the wrap pref to the first tab */
-    npp_box_pack(GTK_BOX(s_editor_container), s_search_bar, FALSE, 0);
     return s_editor_container;
 }
 
@@ -3657,6 +3633,7 @@ void editor_new_doc(void)
     NppDoc *doc = g_new0(NppDoc, 1);
     doc->new_index  = next_untitled_index();
     doc->encoding   = g_strdup(g_prefs.default_encoding);
+    doc->last_edit  = g_get_real_time() / G_USEC_PER_SEC;   /* GAP-194 */
 
     GtkWidget *sci = scintilla_new();
     doc->sci = sci;
@@ -3769,6 +3746,7 @@ gboolean editor_open_path(const char *path)
     } else {
         NppDoc *doc = g_new0(NppDoc, 1);
         doc->filepath = g_strdup(path);
+        doc->last_edit = g_get_real_time() / G_USEC_PER_SEC;   /* GAP-194 */
         sci = scintilla_new();
         doc->sci = sci;
         g_object_set_data(G_OBJECT(sci), "npp-doc", doc);
@@ -3974,7 +3952,16 @@ static gboolean save_doc_to_path(NppDoc *doc, const char *path)
         }
         g_ptr_array_free(all, TRUE);
     }
+    doc->dirty_from_backup = FALSE;   /* GH #19 — this IS a real save */
     sci_msg(doc->sci, SCI_SETSAVEPOINT, 0, 0);
+    /* GH #19 (macOS dfabea0) — a recovered tab that just got a real home:
+     * drop the "(recovered)" dressing so the tab shows the saved name. */
+    if (doc->recovered_from_name) {
+        g_free(doc->recovered_from_name);
+        doc->recovered_from_name = NULL;
+        g_free(doc->custom_name);
+        doc->custom_name = NULL;
+    }
     /* GAP-93 — re-detect the language when the extension changed (Save
      * As with a new name; macOS EditorView.mm:984-994, same slot: after
      * the save-point, before NPPN_FILESAVED). Runs the exact open-time
@@ -4042,10 +4029,13 @@ static gboolean save_as_dialog_for(NppDoc *doc)
     } else {
         /* Untitled tab: default a sensible file name — the tab's "new N"
          * plus the language's primary extension, else .txt (macOS parity,
-         * commit a8dc095). */
+         * commit a8dc095). A tab recovered from a crash suggests the name
+         * it had before, not the "(recovered)" title (GH #19). */
         char *ext = doc->language && doc->language[0]
                         ? langsmgr_first_ext(doc->language) : NULL;
-        char *defname = g_strdup_printf("new %d.%s", doc->new_index,
+        char *defname = doc->recovered_from_name && doc->recovered_from_name[0]
+            ? g_strdup(doc->recovered_from_name)
+            : g_strdup_printf("new %d.%s", doc->new_index,
                                         ext ? ext : "txt");
         gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), defname);
         g_free(defname);
@@ -4199,6 +4189,17 @@ static void editor_move_page(GtkWidget *sci, GtkNotebook *dst)
 /* Close one exact tab, in whichever notebook it lives. `dont_save_all`
  * is non-NULL only on close-multiple paths (threads the "Don't Save
  * All" batch decision through consecutive prompts). */
+/* y2m.9 — fired from close_sci_full when the last tab of the last pane
+ * closed with the pref on. */
+static gboolean exit_on_last_tab_idle(gpointer u)
+{
+    (void)u;
+    GApplication *app = g_application_get_default();
+    if (app)
+        g_action_group_activate_action(G_ACTION_GROUP(app), "quit", NULL);
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean close_sci_full(GtkWidget *sci, gboolean *dont_save_all)
 {
     if (!sci) return FALSE;
@@ -4222,6 +4223,7 @@ static gboolean close_sci_full(GtkWidget *sci, gboolean *dont_save_all)
     gtk_notebook_remove_page(nb, gtk_notebook_page_num(nb, sw));
     g_free(doc->filepath);
     g_free(doc->custom_name);
+    g_free(doc->recovered_from_name);
     g_free(doc->encoding);
     g_free(doc->language);
     g_free(doc->backup_filepath);
@@ -4238,9 +4240,28 @@ static gboolean close_sci_full(GtkWidget *sci, gboolean *dont_save_all)
     else if (s_notebook_h && nbw == s_notebook_h &&
              gtk_notebook_get_n_pages(nb) == 0)
         editor_collapse_secondary(FALSE);
-    /* Keep at least one tab in the primary view. */
-    if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook)) == 0)
+    /* Keep at least one tab in the primary view — unless "Exit on close
+     * the last tab" is on and EVERY pane is empty (npplnx-y2m.9, macOS
+     * 5ac183f / upstream #369): then quit instead of respawning an
+     * untitled buffer. A populated split keeps the window alive (the
+     * primary falls back to a fresh tab, same as macOS's delegate
+     * fallback). The quit is deferred to idle and routed through the
+     * app "quit" action so the GH#19-hardened session/shutdown path
+     * (manifest sync, plugin SHUTDOWN, single-save) runs unchanged. */
+    if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook)) == 0) {
+        gboolean split_populated =
+            (s_notebook_v &&
+             gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook_v)) > 0) ||
+            (s_notebook_h &&
+             gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook_h)) > 0);
+        if (g_prefs.exit_on_close_last_tab && !split_populated) {
+            g_idle_add(exit_on_last_tab_idle, NULL);
+            update_window_title();
+            main_doclist_refresh();
+            return TRUE;
+        }
         editor_new_doc();
+    }
 
     update_window_title();
     main_doclist_refresh();
@@ -4430,6 +4451,11 @@ void editor_clone_to_view(gboolean vertical)
                                             : g_prefs.default_encoding);
     doc->filepath  = src->filepath ? g_strdup(src->filepath) : NULL;
     doc->language  = src->language ? g_strdup(src->language) : NULL;
+    doc->last_edit = src->last_edit;   /* GAP-194 — macOS copies the
+                                        * source's lastEditDate; afterwards
+                                        * each view's own SCN_MODIFIED
+                                        * keeps its doc current (Scintilla
+                                        * notifies every attached view). */
 
     GtkWidget *sci = scintilla_new();
     doc->sci = sci;
@@ -4798,6 +4824,11 @@ gboolean editor_close_all_but_pinned(void)
 
 void editor_close_all_quit(GApplication *app)
 {
+    /* GH #19 — the quit path owns the final session write; the periodic
+     * manifest sync must not race the teardown from the backup tick. */
+    extern void session_set_quitting(void);
+    session_set_quitting();
+
     GPtrArray *docs = editor_all_docs();
 
     /* GAP-132 — decide via the shared sessionPersistenceEnabled seam, not
@@ -4877,6 +4908,8 @@ void editor_close_all_quit(GApplication *app)
             filewatch_stop(doc);
             gtk_notebook_remove_page(nb, 0);
             g_free(doc->filepath);
+            g_free(doc->custom_name);
+            g_free(doc->recovered_from_name);
             g_free(doc->encoding);
             g_free(doc->language);
             g_free(doc->backup_filepath);
@@ -5348,7 +5381,7 @@ gboolean editor_rename(void)
         gtk_widget_set_margin_top(hbox, 8);
         gtk_widget_set_margin_bottom(hbox, 8);
         npp_box_pack(GTK_BOX(content), hbox, FALSE, 0);
-        npp_box_pack(GTK_BOX(hbox), gtk_label_new("Tab name:"), FALSE, 0);
+        npp_box_pack(GTK_BOX(hbox), gtk_label_new(i18n_translate("Tab name:")), FALSE, 0);
         GtkWidget *entry = gtk_entry_new();
         gtk_entry_set_text(GTK_ENTRY(entry), cur);
         gtk_entry_set_width_chars(GTK_ENTRY(entry), 30);
@@ -5390,7 +5423,7 @@ gboolean editor_rename(void)
     gtk_widget_set_margin_top(hbox, 8);
     gtk_widget_set_margin_bottom(hbox, 8);
     npp_box_pack(GTK_BOX(content), hbox, FALSE, 0);
-    npp_box_pack(GTK_BOX(hbox), gtk_label_new("New name:"), FALSE, 0);
+    npp_box_pack(GTK_BOX(hbox), gtk_label_new(i18n_translate("New name:")), FALSE, 0);
 
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(entry), base);
@@ -5431,25 +5464,6 @@ gboolean editor_rename(void)
     return renamed;
 }
 
-void editor_incr_search_show(void)
-{
-    gtk_widget_show(s_search_bar);
-    gtk_widget_grab_focus(s_search_entry);
-    incr_search_do();
-}
-
-void editor_incr_search_close(void)
-{
-    gtk_widget_hide(s_search_bar);
-    NppDoc *doc = editor_current_doc();
-    if (doc) {
-        sptr_t doclen = sci_msg(doc->sci, SCI_GETLENGTH, 0, 0);
-        sci_msg(doc->sci, SCI_SETINDICATORCURRENT, INCR_INDICATOR, 0);
-        sci_msg(doc->sci, SCI_INDICATORCLEARRANGE, 0, doclen);
-        gtk_widget_grab_focus(doc->sci);
-    }
-    s_incr_match_end = -1;
-}
 
 /* GAP-107 — overlay wrapping the primary editor notebook; the update
  * card hangs off it so it floats over the editor without stealing

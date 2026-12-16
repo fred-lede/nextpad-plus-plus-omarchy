@@ -34,6 +34,7 @@
 
 #include <string.h>
 #include <gdk/gdkkeysyms.h>
+#include "i18n.h"
 
 /* ─────────────────────────────────────────────────────────────────────── */
 /* Per-frame state                                                        */
@@ -625,16 +626,26 @@ static void install_panel_selection_css_once(void)
     if (done) return;
     done = TRUE;
     const char *css =
+        /* Neutral tint of the CURRENT text colour, so the one value
+         * adapts to the mode (was hardcoded #dcdcdc — light grey under
+         * dark mode's white text made selected rows unreadable, user
+         * report 2026-09-29): light mode ~#d9d9d9, dark mode ~#4c4c4c.
+         * The tint is SEMI-TRANSPARENT, so it must paint exactly once —
+         * the row carries it and the cell layer goes transparent
+         * (row+cell both tinted measured as a double-stacked ~#676767). */
         /* GtkListView / GtkColumnView */
         ".npp-panel-content listview > row:selected,"
-        ".npp-panel-content listview > row:selected cell,"
         /* GtkTreeView (gtk_tree_view_new_with_model). The selection
          * paints on the .view child node when a row is :selected. */
         ".npp-panel-content treeview.view:selected,"
         ".npp-panel-content treeview > cell:selected,"
         /* GtkListBox */
         ".npp-panel-content list > row:selected {"
-        "  background-color: #dcdcdc;"
+        "  background-color: alpha(currentColor, 0.15);"
+        "  color: inherit;"
+        "}"
+        ".npp-panel-content listview > row:selected cell {"
+        "  background-color: transparent;"
         "  color: inherit;"
         "}";
     GtkCssProvider *p = gtk_css_provider_new();
@@ -744,7 +755,7 @@ GtkWidget *panel_frame_new(const char *name,
     pf_apply_css(st->pop_button);
     st->pop_image = pf_make_pop_image(FALSE);
     gtk_container_add(GTK_CONTAINER(st->pop_button), st->pop_image);
-    gtk_widget_set_tooltip_text(st->pop_button, "Detach");
+    gtk_widget_set_tooltip_text(st->pop_button, i18n_translate("Detach"));
     g_signal_connect(st->pop_button, "clicked",
                      G_CALLBACK(on_pop_clicked), frame);
 
@@ -770,7 +781,7 @@ GtkWidget *panel_frame_new(const char *name,
         gtk_image_set_pixel_size(GTK_IMAGE(x_img), 11);
         gtk_container_add(GTK_CONTAINER(st->close_button), x_img);
     }
-    gtk_widget_set_tooltip_text(st->close_button, "Close panel");
+    gtk_widget_set_tooltip_text(st->close_button, i18n_translate("Close panel"));
     g_signal_connect(st->close_button, "clicked",
                      G_CALLBACK(on_close_clicked), frame);
 

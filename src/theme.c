@@ -284,6 +284,32 @@ static void theme_install_corner_css(void)
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
 }
 
+/* Tooltips: GTK themes ship DARK tooltips in BOTH variants (Adwaita and
+ * Yaru alike), while macOS pairs the tooltip with the mode — light grey
+ * with near-black text in light mode (user request 2026-09-29, macOS
+ * screenshots). Dark mode keeps the theme's own dark tooltip untouched;
+ * light mode swaps in the macOS-like palette. Provider priority beats
+ * theme specificity (GTK sorts providers before selectors), so plain
+ * `tooltip` reliably overrides the theme's `tooltip.background`. */
+static GtkCssProvider *s_tooltip_css = NULL;
+
+static void theme_install_tooltip_css(gboolean dark)
+{
+    if (!s_tooltip_css) {
+        s_tooltip_css = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(
+            gdk_display_get_default(), GTK_STYLE_PROVIDER(s_tooltip_css),
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
+    }
+    gtk_css_provider_load_from_data(s_tooltip_css,
+        dark ? "" :
+        "tooltip, tooltip.background {\n"
+        "  background-color: #ececec;\n"
+        "  color: rgba(0,0,0,0.92);\n"
+        "  border: 1px solid rgba(0,0,0,0.18);\n"
+        "}\n", -1);
+}
+
 void theme_apply(ThemeMode mode)
 {
     theme_install_corner_css();
@@ -296,6 +322,9 @@ void theme_apply(ThemeMode mode)
      *    headerbars, etc.) repaints into the right palette — including the
      *    light-variant gtk-theme-name swap when the desktop theme is dark. */
     theme_apply_gtk_settings(dark);
+
+    /* 2b) Mode-matched tooltip palette (macOS parity, 2026-09-29). */
+    theme_install_tooltip_css(dark);
 
     /* 3) Load matching Scintilla theme. */
     gboolean theme_loaded = load_theme_for_mode(dark);
@@ -421,15 +450,24 @@ void theme_modern_reload(void)
 
     /* Flat tab strip: rounded-top tabs on the flat chrome, warm tint on
      * the active tab (screenshot's peach), hairline borders. */
+    /* GH #16 — the wrapped multi-row strip must look IDENTICAL to the docked
+     * Tahoe tabs (flat, 8px-rounded, warm-tint active, NO orange stripe), in
+     * both light and dark. install_tab_color_css() gives the strip the CLASSIC
+     * tab look via shared selectors; here each Tahoe tab rule ALSO lists the
+     * strip equivalents (this provider is APPLICATION+10, so it wins), making
+     * a wrapped Tahoe tab share the exact Tahoe styling. The strip container
+     * (.npp-tabstrip) also takes the Tahoe window background. */
     g_string_append_printf(css,
-        ".npp-modern notebook.npp-editor-tabs > header {\n"
+        ".npp-modern notebook.npp-editor-tabs > header,\n"
+        ".npp-modern .npp-tabstrip {\n"
         "  background: %s; border: none; box-shadow: none;\n"
         "}\n"
         /* Inactive tabs sit 3px lower than the active one — macOS
          * NppTabBar kActiveBoost = 3.0 (active tab is slightly taller).
          * Bottoms stay flush (margin-bottom 0); the boost comes off the
          * top edge, exactly like the macOS drawing. */
-        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab {\n"
+        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab,\n"
+        ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab {\n"
         "  background: %s;\n"
         "  background-image: none;\n"           /* kill Classic's gradient */
         "  border: 1px solid %s;\n"
@@ -438,13 +476,15 @@ void theme_modern_reload(void)
         "  margin: 6px 1px 0 1px;\n"
         "  padding: 1px 10px;\n"
         "}\n"
-        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab:hover {\n"
+        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab:hover,\n"
+        ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab:hover {\n"
         "  background-image: none;\n"
         "  background-color: alpha(%s, 0.75);\n"
         "}\n"
         /* Active tab: FULL warm tint, no stripe (the orange top line was
          * Classic's inset box-shadow leaking through), and 3px taller. */
-        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab:checked {\n"
+        ".npp-modern notebook.npp-editor-tabs > header > tabs > tab:checked,\n"
+        ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab.active-tab {\n"
         "  background: %s;\n"
         "  background-image: none;\n"
         "  box-shadow: none;\n"
@@ -453,6 +493,20 @@ void theme_modern_reload(void)
         win_bg, tab_bg, capsule_bd,
         dark ? "#4a4a52" : "#ffffff",
         tab_active);
+
+    /* GH #16 — tighten the inter-ROW spacing for the WRAPPED Tahoe strip
+     * only. The 6px top margin that lifts a single-row tab off the chrome
+     * becomes a big gap once rows stack (row_spacing 2px + 6px = ~8px). Halve
+     * it to ~4px (2px here + the 2px flowbox row_spacing); a 2px active boost
+     * is kept. Strip-only + same-selector-later, so it overrides the shared
+     * rule above without touching the docked single-row tabs (which keep 6px). */
+    g_string_append(css,
+        ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab {\n"
+        "  margin-top: 2px;\n"
+        "}\n"
+        ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab.active-tab {\n"
+        "  margin-top: 0;\n"
+        "}\n");
 
     /* Side-panel title bars: +1px over Classic's 25px so the hairline
      * under the panel title aligns flawlessly with the Tahoe-inspired
@@ -476,11 +530,14 @@ void theme_modern_reload(void)
     for (int i = 0; i < 5; i++) {
         g_string_append_printf(css,
             ".npp-modern notebook.npp-editor-tabs > header > tabs > tab.tab-color-%d,\n"
-            ".npp-modern notebook.npp-editor-tabs > header > tabs > tab.tab-color-%d:checked {\n"
+            ".npp-modern notebook.npp-editor-tabs > header > tabs > tab.tab-color-%d:checked,\n"
+            /* GH #16 — same full-tint on the wrapped strip's coloured tabs. */
+            ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab.tab-color-%d,\n"
+            ".npp-modern .npp-tabstrip flowboxchild.npp-strip-tab.tab-color-%d.active-tab {\n"
             "  box-shadow: none;\n"
             "  background: alpha(%s, %.2f);\n"
             "}\n",
-            i + 1, i + 1, kTabTint[i], tint_alpha);
+            i + 1, i + 1, i + 1, i + 1, kTabTint[i], tint_alpha);
     }
 
     gtk_css_provider_load_from_data(s_modern_css, css->str, -1);

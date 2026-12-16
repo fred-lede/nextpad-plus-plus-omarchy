@@ -11,6 +11,7 @@
 #include "sci_c.h"
 #include <stdio.h>
 #include <string.h>
+#include "i18n.h"
 
 /* ------------------------------------------------------------------ */
 /* Module state (persistent singleton)                                */
@@ -28,8 +29,7 @@ static GtkWidget *s_radio_dec    = NULL;
 static GtkWidget *s_radio_hex    = NULL;
 static GtkWidget *s_radio_oct    = NULL;
 static GtkWidget *s_radio_bin    = NULL;     /* Q-align: Binary format */
-static GtkWidget *s_chk_leading  = NULL;
-static GtkWidget *s_chk_lead_spc = NULL;     /* Q-align: leading-spaces */
+static GtkWidget *s_combo_leading = NULL;   /* Leading: None/Zeros/Spaces */
 
 /* ------------------------------------------------------------------ */
 /* Apply operation                                                    */
@@ -67,10 +67,11 @@ static void apply_column_edit(void)
     if (!insert_text) {
         initial     = (gint)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(s_spin_init));
         step        = (gint)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(s_spin_step));
-        lead_zeros  = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_chk_leading));
-        lead_spaces = s_chk_lead_spc
-            ? gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_chk_lead_spc))
-            : FALSE;
+        {
+            int lead = gtk_combo_box_get_active(GTK_COMBO_BOX(s_combo_leading));
+            lead_zeros  = (lead == 1);
+            lead_spaces = (lead == 2);
+        }
         if      (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_radio_hex))) fmt = 1;
         else if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_radio_oct))) fmt = 2;
         else if (s_radio_bin &&
@@ -189,7 +190,7 @@ static void on_cancel(GtkButton *b, gpointer d)
 static void build_dialog(GtkWidget *parent)
 {
     s_dialog = gtk_window_new();
-    gtk_window_set_title(GTK_WINDOW(s_dialog), "Column Editor");
+    gtk_window_set_title(GTK_WINDOW(s_dialog), i18n_translate("Column Editor"));
     gtk_window_set_resizable(GTK_WINDOW(s_dialog), FALSE);
     if (parent)
         gtk_window_set_transient_for(GTK_WINDOW(s_dialog), GTK_WINDOW(parent));
@@ -215,7 +216,7 @@ static void build_dialog(GtkWidget *parent)
         gtk_widget_set_margin_start (page, 8);
         gtk_widget_set_margin_end   (page, 8);
 
-        GtkWidget *lbl = gtk_label_new("Text to insert:");
+        GtkWidget *lbl = gtk_label_new(i18n_translate("Text to insert:"));
         s_text_entry = gtk_entry_new();
         gtk_widget_set_size_request(s_text_entry, 220, -1);
         g_signal_connect(s_text_entry, "activate", G_CALLBACK(on_ok), NULL);
@@ -224,7 +225,7 @@ static void build_dialog(GtkWidget *parent)
         npp_box_pack(GTK_BOX(page), s_text_entry, TRUE, 0);
 
         gtk_notebook_append_page(GTK_NOTEBOOK(s_notebook), page,
-                                 gtk_label_new("Insert Text"));
+                                 gtk_label_new(i18n_translate("Text to Insert")));
     }
 
     /* Page 1: Insert Number */
@@ -238,12 +239,12 @@ static void build_dialog(GtkWidget *parent)
         gtk_widget_set_margin_end   (page, 8);
 
         /* Initial / Step */
-        GtkWidget *lbl_init = gtk_label_new("Initial:");
+        GtkWidget *lbl_init = gtk_label_new(i18n_translate("Initial number:"));
         gtk_widget_set_halign(lbl_init, GTK_ALIGN_END);
         s_spin_init = gtk_spin_button_new_with_range(-1000000, 1000000, 1);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(s_spin_init), 1);
 
-        GtkWidget *lbl_step = gtk_label_new("Step:");
+        GtkWidget *lbl_step = gtk_label_new(i18n_translate("Increase by:"));
         gtk_widget_set_halign(lbl_step, GTK_ALIGN_END);
         s_spin_step = gtk_spin_button_new_with_range(-1000000, 1000000, 1);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(s_spin_step), 1);
@@ -254,16 +255,16 @@ static void build_dialog(GtkWidget *parent)
         gtk_grid_attach(GTK_GRID(page), s_spin_step, 3, 0, 1, 1);
 
         /* Format radios */
-        GtkWidget *lbl_fmt = gtk_label_new("Format:");
+        GtkWidget *lbl_fmt = gtk_label_new(i18n_translate("Format:"));
         gtk_widget_set_halign(lbl_fmt, GTK_ALIGN_END);
-        s_radio_dec = gtk_radio_button_new_with_label(NULL, "Decimal");
+        s_radio_dec = gtk_radio_button_new_with_label(NULL, i18n_translate("Dec"));
         s_radio_hex = gtk_radio_button_new_with_label_from_widget(
-            GTK_RADIO_BUTTON(s_radio_dec), "Hex");
+            GTK_RADIO_BUTTON(s_radio_dec), i18n_translate("Hex"));
         s_radio_oct = gtk_radio_button_new_with_label_from_widget(
-            GTK_RADIO_BUTTON(s_radio_dec), "Octal");
+            GTK_RADIO_BUTTON(s_radio_dec), i18n_translate("Oct"));
         /* Q-align: Binary format (macOS parity). */
         s_radio_bin = gtk_radio_button_new_with_label_from_widget(
-            GTK_RADIO_BUTTON(s_radio_dec), "Binary");
+            GTK_RADIO_BUTTON(s_radio_dec), i18n_translate("Bin"));
 
         GtkWidget *fmt_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         npp_box_pack(GTK_BOX(fmt_box), s_radio_dec, FALSE, 0);
@@ -274,16 +275,25 @@ static void build_dialog(GtkWidget *parent)
         gtk_grid_attach(GTK_GRID(page), lbl_fmt, 0, 1, 1, 1);
         gtk_grid_attach(GTK_GRID(page), fmt_box, 1, 1, 3, 1);
 
-        /* Leading zeros / spaces (Q-align: leading-spaces option). */
-        s_chk_leading  = gtk_check_button_new_with_label("Leading zeros");
-        s_chk_lead_spc = gtk_check_button_new_with_label("Leading spaces");
-        GtkWidget *lead_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-        npp_box_pack(GTK_BOX(lead_box), s_chk_leading, FALSE, 0);
-        npp_box_pack(GTK_BOX(lead_box), s_chk_lead_spc, FALSE, 0);
-        gtk_grid_attach(GTK_GRID(page), lead_box, 1, 2, 3, 1);
+        /* npplnx-5g7 — Windows/macOS "Leading:" combo (rows 2038/2039)
+         * replaces the two checkboxes; the mutually exclusive choice was
+         * always the real semantics. The value strings stay raw English:
+         * neither engine harvests <ComboBox><Element> rows (last-wins
+         * dlgattr:Element:name collision), and the text-keyed route
+         * returns the style-list "None (Normal text)" variant — same
+         * raw-English parity as macOS ColumnEditorPanel.mm. */
+        GtkWidget *lbl_lead = gtk_label_new(i18n_translate("Leading:"));
+        gtk_widget_set_halign(lbl_lead, GTK_ALIGN_END);
+        s_combo_leading = gtk_combo_box_text_new();
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(s_combo_leading), "None");
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(s_combo_leading), "Zeros");
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(s_combo_leading), "Spaces");
+        gtk_combo_box_set_active(GTK_COMBO_BOX(s_combo_leading), 0);
+        gtk_grid_attach(GTK_GRID(page), lbl_lead,        0, 2, 1, 1);
+        gtk_grid_attach(GTK_GRID(page), s_combo_leading, 1, 2, 1, 1);
 
         gtk_notebook_append_page(GTK_NOTEBOOK(s_notebook), page,
-                                 gtk_label_new("Insert Number"));
+                                 gtk_label_new(i18n_translate("Number to Insert")));
     }
 
     /* ---- Buttons ---- */
@@ -291,7 +301,7 @@ static void build_dialog(GtkWidget *parent)
     npp_box_pack(GTK_BOX(outer), btn_box, FALSE, 0);
 
     GtkWidget *btn_ok  = gtk_button_new_with_label("OK");
-    GtkWidget *btn_can = gtk_button_new_with_label("Cancel");
+    GtkWidget *btn_can = gtk_button_new_with_label(i18n_translate("Cancel"));
     gtk_widget_set_size_request(btn_ok,  80, -1);
     gtk_widget_set_size_request(btn_can, 80, -1);
     g_signal_connect(btn_ok,  "clicked", G_CALLBACK(on_ok),     NULL);

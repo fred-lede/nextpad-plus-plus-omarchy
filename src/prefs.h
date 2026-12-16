@@ -147,6 +147,18 @@ typedef struct {
     /* ── Auto-completion (lives on Editor tab) ──────────────── */
     gboolean autocomplete_enabled;    /* default TRUE */
     int      autocomplete_min_chars;  /* trigger after N chars, default 1 */
+    /* GH #13 — "Insert Selection: TAB / ENTER" (Windows
+     * _autocInsertSelectedUseTAB/ENTER, macOS kPrefAutoCompleteInsert*):
+     * when off, that key cancels the completion list and performs its
+     * normal edit instead of accepting the highlighted item. */
+    gboolean ac_insert_tab;           /* default TRUE */
+    gboolean ac_insert_enter;         /* default TRUE */
+    /* Auto-Insert user-defined matched pairs (Windows UserDefinePair
+     * children of the auto-insert GUIConfig / macOS
+     * kPrefAutoInsertUserPairs): up to 3 single-ASCII open/close pairs;
+     * 0 = slot unused. */
+    char     ai_user_open[3];
+    char     ai_user_close[3];
     gboolean func_params_hint;        /* default TRUE */
     gboolean spell_check;             /* default FALSE */
 
@@ -227,6 +239,7 @@ typedef struct {
     /* ── Tab bar (under General) ────────────────────────────── */
     gboolean tab_close_button;        /* default TRUE */
     gboolean double_click_tab_close;  /* default FALSE */
+    gboolean exit_on_close_last_tab;  /* y2m.9 (macOS 5ac183f, #369); default FALSE */
 
     /* ── Backup ─────────────────────────────────────────────── */
     char     backup_custom_dir[1024]; /* "" = default <user>/backup
